@@ -185,7 +185,13 @@ public/tarzan-img/
 /docs/superpowers/
 /release/*.meta.json
 
-# ÖÊÁ¿Éó¼Æ²úÎï£¨CSV/xlsx Ìå»ı´ó£¬°´Ğè±¾µØÉú³É£©
+# ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Æ²ï¿½ï¿½ï£¨CSV/xlsx ï¿½ï¿½ï¿½ï¿½ó£¬°ï¿½ï¿½è±¾ï¿½ï¿½ï¿½ï¿½ï¿½É£ï¿½
 /report/
 
 .gh-token
+.sf-key
+.ollama-key
+.ofm-key
+
+# åå›¾/ç²‰ç¬”é‡‡é›†ä¸­é—´äº§ç‰©ä¸ tokenï¼ˆä»…æœ¬åœ°ï¼‰
+research/

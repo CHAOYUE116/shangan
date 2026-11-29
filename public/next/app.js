@@ -122,7 +122,7 @@ function sheet(html) {
 }
 function closeSheet() { const w = $('#sheet'); w.hidden = true; w.innerHTML = ''; }
 
-const APP_VERSION = '0.9.78';
+const APP_VERSION = '1.0.0';
 
 // 纠错上报：默认走 ntfy.sh 公共话题（免注册、免登录、App 里不放任何 token）。
 // 地址可远程改：启动时读 release/feedback.json，读到就用它覆盖下面这些默认值 →
@@ -2814,6 +2814,31 @@ function updProgress(opts) {
     ${o.tip ? `<div class="upd-prog-tip">${esc(o.tip)}</div>` : ''}</div>`;
 }
 
+/* 相册里「本 App 写入」的图片：统计 + 一键清理。
+   判定靠 MediaStore 的 owner_package_name（Android 10+ 由系统记录写入方），
+   所以只可能删到上岸自己存进去的图，用户自己的照片一张都不会碰。 */
+async function openMediaAudit() {
+  if (!window.NativeMedia) { toast('这个版本没有相册检查'); return; }
+  sheet(`<div class="sheet-head"><b>相册里的 App 图片</b><button class="sheet-close">✕</button></div><div class="card-sub">正在读取系统相册索引…</div>`);
+  let r = null;
+  try { r = JSON.parse(window.NativeMedia.audit()); } catch (e) { r = { ok: false, error: String(e && e.message || e) }; }
+  const mb = (b) => (Number(b || 0) / 1048576).toFixed(1);
+  if (!r || !r.ok) {
+    sheet(`<div class="sheet-head"><b>相册里的 App 图片</b><button class="sheet-close">✕</button></div>
+      <div class="card-sub">读不到相册索引（${esc((r && r.error) || '未知原因')}）。这项检查需要 Android 10 及以上。</div>`);
+    return;
+  }
+  const rows = (r.sample || []).map((s) => `<div class="kv"><span class="ell">${esc(s.name || '')}</span><span>${s.size ? mb(s.size) + ' MB' : ''}</span></div>`).join('');
+  sheet(`<div class="sheet-head"><b>相册里的 App 图片</b><button class="sheet-close">✕</button></div>
+    <div class="kv"><span>系统相册里图片总数</span><b>${r.total}</b></div>
+    <div class="kv"><span>其中由上岸写入</span><b>${r.owned} 张 · ${mb(r.ownedSize)} MB</b></div>
+    ${r.owned
+      ? `<div class="card-sub">下面这些是系统记录「写入方 = 上岸」的图片。清理只删这些，你自己的照片一张都不会动。</div>
+         ${rows}
+         <button class="btn btn-block" data-act="media-clean">清理这 ${r.owned} 张（约 ${mb(r.ownedSize)} MB）</button>`
+      : `<div class="card-sub">没有找到由上岸写入的图片 —— 说明相册里那些题图/公式图不是 App 存的。它们多半是「长按保存网页图片」或截图，系统把来源记成了浏览器/相册本身，那种得在相册里按相簿筛。<br><br>App 里的题图一直存在应用私有目录（不经过相册），换机时也不会跑到相册里。</div>`}`);
+}
+
 function checkUpdate(mode) {
   if (!window.AppUpdate) { toast('在线更新只在 App 内可用'); return; }
   // 题库和 App 是两条独立的更新链：各查各的，各说各的。
@@ -3377,6 +3402,7 @@ function renderMe() {
     <div class="menu-row" data-act="backup"><div class="menu-ico" style="background:var(--green-soft);color:var(--green)">${iconSvg('database')}</div><div class="subject-main"><div class="subject-title">数据与备份</div><div class="subject-sub">导出到文件 · 换机迁移 · 每周自动存档</div></div><span class="chev">›</span></div>
     ${window.AppUpdate ? `<div class="menu-row" data-act="update"><div class="menu-ico" style="background:var(--primary-soft);color:var(--primary)">${iconSvg('cloud')}</div><div class="subject-main"><div class="subject-title">检查题库更新</div><div class="subject-sub">只更新题库数据，不动 App</div></div><span class="chev">›</span></div>` : ''}
     ${window.AppUpdate ? `<div class="menu-row" data-act="app-update"><div class="menu-ico" style="background:var(--amber-soft);color:#9a6700">${iconSvg('download')}</div><div class="subject-main"><div class="subject-title">检查 App 新版本</div><div class="subject-sub">当前 v${APP_VERSION}${window.__NEW_APP_VER ? ` · 有新版本 ${esc(window.__NEW_APP_VER)}` : ''}</div></div><span class="chev">›</span></div>` : ''}
+    ${window.NativeMedia ? `<div class="menu-row" data-act="media-audit"><div class="menu-ico" style="background:var(--primary-soft);color:var(--primary)">${iconSvg('image')}</div><div class="subject-main"><div class="subject-title">检查相册里的 App 图片</div><div class="subject-sub">看看有没有题图/公式图被存进了相册，有就一键清掉</div></div><span class="chev">›</span></div>` : ''}
     <div class="menu-row" data-act="about"><div class="menu-ico">${iconSvg('info')}</div><div class="subject-main"><div class="subject-title">关于上岸</div><div class="subject-sub">v${APP_VERSION} · 题库数据仅个人学习使用</div></div><span class="chev">›</span></div>
     ${window.__LAB__ ? `<div class="menu-row" data-act="lab-open"><div class="menu-ico" style="background:rgba(224,163,46,.14);color:#B87B14">${iconSvg('sparkle')}</div><div class="subject-main"><div class="subject-title">实验室 · 自学习引擎</div><div class="subject-sub">测试版专用 · 用自己的记录回测能力模型</div></div><span class="chev">›</span></div>` : ''}
   </div>`;
@@ -4251,6 +4277,14 @@ document.addEventListener('click', (e) => {
   if (a === 'about') { sheet(`<div class="sheet-head"><b>关于上岸</b><button class="sheet-close">✕</button></div><div class="card-sub">上岸 v${APP_VERSION} · 本地离线题库<br>题库与解析来源：粉笔等公开整理，仅限个人学习使用，请勿传播或商用。<br>不提供公开商店分发。</div>`); return; }
   if (a === 'ai') { openAi(); return; }
   if (a === 'update') { checkUpdate('tiku'); return; }
+  if (a === 'media-audit') { openMediaAudit(); return; }
+  if (a === 'media-clean') {
+    let n = 0;
+    try { n = window.NativeMedia.clean(); } catch { n = 0; }
+    toast(n ? `已清理 ${n} 张` : '没有可清理的图片');
+    openMediaAudit();
+    return;
+  }
   if (a === 'app-update') { checkUpdate('app'); return; }
   if (a === 'politics-refresh') { _politics = null; openPolitics(); return; }
   if (a === 'ai-teach') { openAi(); go('me'); return; }
