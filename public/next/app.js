@@ -122,7 +122,7 @@ function sheet(html) {
 }
 function closeSheet() { const w = $('#sheet'); w.hidden = true; w.innerHTML = ''; }
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.0.1';
 
 // 纠错上报：默认走 ntfy.sh 公共话题（免注册、免登录、App 里不放任何 token）。
 // 地址可远程改：启动时读 release/feedback.json，读到就用它覆盖下面这些默认值 →
@@ -4650,11 +4650,13 @@ async function buildNewQuestions(n) {
           .map((q) => {
             let oc = 0;
             try { oc = Array.isArray(q.options) ? q.options.length : JSON.parse(q.options || '[]').length; } catch { oc = 0; }
-            const p = E2.predict({ sub: p.subject, chapter: q.chapter || w.name, type: q.type, optionCount: oc, qid: q.id });
+            // 注意：这里不能叫 p —— 外层 for (const p of plan) 的 p 会被块级同名声明遮蔽，
+            // 初始值里的 p.subject 会命中「尚未初始化」的新变量，直接抛 TDZ 错误。
+            const pred = E2.predict({ sub: p.subject, chapter: q.chapter || w.name, type: q.type, optionCount: oc, qid: q.id });
             const est = Number(q.difficultyEst ?? q.difficulty) || 5;
-            const score = p == null
+            const score = pred == null
               ? Math.abs(est - wantEst) / 9
-              : Math.abs(p - (E2.ZPD_TARGET || 0.75));
+              : Math.abs(pred - (E2.ZPD_TARGET || 0.75));
             return { q, score: score + Math.random() * 0.06 };
           })
           .sort((a, b) => a.score - b.score)
