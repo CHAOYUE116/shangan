@@ -647,7 +647,7 @@ textarea.field { resize: vertical; line-height: 1.5; }
 .hero-kick span { font-weight: 500; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .hero-h1 { margin: 8px 0 5px; font-size: 27px; line-height: 1.4; font-weight: 750; }
 .hero-h1 em { font-style: normal; font-size: 29px; color: var(--primary); }
-.hero-sub { font-size: 14px; color: var(--text-2); line-height: 1.6; }
+.hero-sub { font-size: 14px; color: var(--text-2); line-height: 1.6; text-wrap: balance; }
 .hero-bar { height: 6px; background: #e1e8f6; border-radius: 999px; overflow: hidden; margin: 15px 0 20px; }
 [data-theme="dark"] .hero-bar { background: #303b52; }
 .hero-bar i { display: block; height: 100%; background: var(--primary); border-radius: 999px; transition: width .3s; }
@@ -715,6 +715,10 @@ textarea.field { resize: vertical; line-height: 1.5; }
 /* 首页三块快捷：竖排，避免文字截断 */
 .quick-row.three .quick-card { flex-direction: column; align-items: center; text-align: center; gap: 7px; padding: 12px 5px; }
 .quick-row.three .quick-card .quick-main { width: 100%; align-items: center; }
+@media (max-width: 350px) {
+  .quick-row.three { gap: 7px; }
+  .quick-row.three .quick-card { padding-inline: 3px; }
+}
 .quick-row.three .quick-card .quick-main i { font-size: 12px; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; }
 
 .ana-h { flex-wrap: wrap; gap: 8px; }

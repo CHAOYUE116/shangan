@@ -5725,14 +5725,17 @@ function renderOnboarding() {
 const AI_OB_KEY = 'sg_ai_onboard';
 
 async function maybeAiOnboard() {
-  if (localStorage.getItem(AI_OB_KEY)) return;
-  let need = true;
+  // 启动后延时检查。用户可能已进入回顾、开始取题或编辑档案，不能再抢走焦点。
+  const available=()=>!document.hidden && S.tab==='home' && !S.userNav && !S.practice.open &&
+    !S.dailyBusy && !$('.diag-load') && $('#sheet')?.hidden && $('#practice')?.hidden &&
+    $('#onboard')?.hidden && !localStorage.getItem(AI_OB_KEY);
+  if (!available()) return;
   try {
     const agents = await api('/api/ai/agents');
+    if (!available()) return;
     S.agents = agents || [];
-    need = !(agents || []).some((a) => a.enabled && a.api_key_masked);
-  } catch { need = false; }
-  if (need) openAiOnboard();
+    if (!S.agents.some(a=>a.enabled && a.api_key_masked)) openAiOnboard();
+  } catch { /* 离线或读取配置失败时保留当前页面 */ }
 }
 
 function openAiOnboard() {

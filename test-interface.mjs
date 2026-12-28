@@ -236,3 +236,43 @@ test('部分选对不算错选，统计排除本卷正确选项，反馈保持�
     assert.equal(result.other.n,1);
   });
 });
+
+test('首页 AI 引导的迟到响应不能覆盖回顾、答题或档案，停留首页仍能配置',async()=>{
+  await screen(async({page})=>{
+    const states=await page.evaluate(async()=>{
+      const original=window.__LOCAL_API_PROMISE__;
+      const real=await original;
+      const calls=[];
+      try {
+        localStorage.removeItem(AI_OB_KEY);
+        window.__LOCAL_API_PROMISE__=Promise.resolve((url,opt)=>url==='/api/ai/agents' ?
+          new Promise(resolve=>calls.push(resolve)) : real(url,opt));
+        const request=maybeAiOnboard();
+        await new Promise(r=>setTimeout(r,10));
+        go('review');
+        const sent=calls.length;
+        calls.splice(0).forEach(fn=>fn([]));
+        await request;
+        const late=!$('#onboard').hidden;
+        window.__LOCAL_API_PROMISE__=Promise.resolve(async (url,opt)=>url==='/api/ai/agents' ? [] : real(url,opt));
+        if (late) return {late};
+        go('home');
+        sheet('<div id="settings-check">档案</div>');
+        await maybeAiOnboard();
+        const sheetKept=$('#onboard').hidden && !!$('#settings-check');
+        closeSheet();
+        S.practice.open=true;
+        await maybeAiOnboard();
+        const questionKept=$('#onboard').hidden;
+        S.practice.open=false;
+        await maybeAiOnboard();
+        const available=!$('#onboard').hidden && !!$('[data-ai-ob-skip]');
+        return {late,sent:sent>0,sheetKept,questionKept,available};
+      } finally {
+        window.__LOCAL_API_PROMISE__=original;
+        localStorage.setItem(AI_OB_KEY,'skip');
+      }
+    });
+    assert.deepEqual(states,{late:false,sent:true,sheetKept:true,questionKept:true,available:true});
+  });
+});
