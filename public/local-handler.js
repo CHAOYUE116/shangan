@@ -178,7 +178,7 @@ export function createLocalHandler({ query, records, store, ai }) {
     // 每题考点名（报告按考点下钻）+ 每题参照统计（本地口径）。
     // 注意不能叫 /keypoints —— 上面 128 行已经占了那个路由（考点树列表），会被先命中返回空数组。
     if (route === 'GET /kp') return records.keypoints({ ids: (qs.get('ids') || '').split(',').filter(Boolean) });
-    if (route === 'GET /refstats') return records.refstats({ ids: (qs.get('ids') || '').split(',').filter(Boolean) });
+    if (route === 'GET /refstats') return records.refstats({ ids: (qs.get('ids') || '').split(',').filter(Boolean), paperId: qs.get('paperId') });
     if (route === 'DELETE /records/wrong') return records.archiveWrong(body||{});
     if (route === 'GET /favorites') return records.favorites({ limit: Number(qs.get('limit') || 50), offset: Number(qs.get('offset') || 0), group: qs.has('group') ? (qs.get('group') || '') : undefined, sub: qs.get('sub') || undefined });
     if (route === 'POST /favorites') return records.toggleFavorite(body.questionId, { subject: body.subject, chapter: body.chapter });

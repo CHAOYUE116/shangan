@@ -68,3 +68,30 @@ export function checkAnswer(q, selected) {
   if (ok == null) result.reason = opts.length ? '答案缺失或与选项不符' : '主观题';
   return result;
 }
+
+// 仅解释已有判分。空答案可能来自背题、未答或旧档缺失，不能据此推断漏选。
+export function selectedIndices(value, count) {
+  if (typeof value === 'string') {
+    value=value.trim();
+    if (value.startsWith('[')) value=list(value);
+    else if (/^\d+(\s*,\s*\d+)+$/.test(value)) value=value.split(',').map(v=>v.trim());
+  }
+  const input = Array.isArray(value) ? value : [value];
+  return [...new Set(input.filter(validIndex).map(Number).filter(i => i < count))].sort((a,b)=>a-b);
+}
+
+export function choiceFeedback(fb, count, multi) {
+  const correct = selectedIndices(fb?.correct,count);
+  const selected = selectedIndices(fb?.selected,count);
+  const graded = fb?.ok != null && correct.length > 0;
+  const missed = graded && multi && selected.length ? correct.filter(i=>!selected.includes(i)) : [];
+  const extra = graded ? selected.filter(i=>!correct.includes(i)) : [];
+  const options = Array.from({length:count},(_,i)=>{
+    const picked = selected.includes(i);
+    if (missed.includes(i)) return {cls:'missed',label:'漏选',picked};
+    if (correct.includes(i)) return {cls:'correct',label:picked ? '选对' : '正确答案',picked};
+    if (extra.includes(i)) return {cls:'wrong',label:'错选',picked};
+    return {cls:'',label:picked ? '你的选择' : '',picked};
+  });
+  return {selected,correct,missed,extra,options};
+}

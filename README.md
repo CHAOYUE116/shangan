@@ -182,6 +182,7 @@ node tools/sync-webapp.mjs --check
 npm.cmd run test:release
 ```
 
+- 单独验证界面可运行 `node test-interface.mjs`。它在临时浏览器中加载合成题库，检查练习、回顾和首页交互。手机验证另用隔离模拟器，真机验收前先导出学习记录。
 - `test:ci` 使用合成数据，可单独检出核心仓库执行。`npm test` 根据本地快照是否齐备自动选择测试。`test:local` 要求有本地题库。`test:release` 进一步核对真实数据库摘要、完整资源、两个接口、Android 的前端镜像和浏览器图片解码。
 - Android 校验需要同级壳工程、JDK 17 和 SDK 34。工作流的可选壳任务从仓库变量 `SHANGAN_ANDROID_REPO` 和 `SHANGAN_ANDROID_SHA` 读取可访问的仓库及固定的 40 位提交号。单独检出核心仓库可运行 `node tools/sync-webapp.mjs --web-only --no-assets` 检查公共资源。已有同级 Android 工程时去掉 `--web-only`。`--no-assets` 跳过本机题图、技能包、数据库和报告，保留题图索引格式检查，不能用于完整打包。
 - 完整构建还需要本机备份中的 `public/next/app-assets/figures/`、`public/app-assets/skill-*.json` 和 `app-assets/`。请按同一题库版本恢复并核验摘要，不要把这些文件加入 Git。

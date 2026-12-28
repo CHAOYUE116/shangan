@@ -602,7 +602,7 @@ async function loadHome() {
     .then((p) => {
       S.politicsCount = (p.items || []).length;
       const label = document.querySelector('#view [data-act="politics"] .quick-main i');
-      if (S.tab === 'home' && label) label.textContent = S.politicsCount ? S.politicsCount + ' 篇 · 每周汇总' : '每周汇总';
+      if (S.tab === 'home' && label) label.textContent = S.politicsCount ? S.politicsCount + ' 篇 · 周更' : '每周汇总';
     })
     .catch(() => { /* ignore */ });
 }
@@ -697,12 +697,14 @@ function renderAnalysisBlock(q, fb, extraBtns, costMs) {
   }
   const ansTxt = correctLetters || answerToLetters(q) || '见解析';
   const ansBlock = blocks.find((b) => b.letter === ansTxt[0]) || blocks.find((b) => !b.ok);
-  const pickedBlock = pickedLetters ? blocks.find((b) => b.letter === pickedLetters[0]) : null;
+  // 多选题的第一个选择可能是对的，拆解只针对实际错选的那一项。
+  const extraLetter = [...pickedLetters].find(ch=>!ansTxt.includes(ch));
+  const pickedBlock = extraLetter ? blocks.find(b=>b.letter===extraLetter) : null;
   const isNeg = /错误的是|不属于|不包括|不符合|不正确|不能/.test(String(q.content || ''));
   const whyTitle = `为什么选 ${ansTxt}`;
   const pickedLabel = pickedBlock && pickedBlock.ok
     ? `${esc(pickedBlock.letter)} 为什么不算答案${isNeg ? '（它本身说法是对的，但题问的是「错误的」）' : ''}`
-    : `${esc(pickedLetters)} 错在哪里`;
+    : `${esc(extraLetter)} 错在哪里`;
   const full = `<div class="ana-line" style="white-space:pre-wrap">${renderRichText(rich || raw)}</div>`;
   const extra = [
     ansBlock && ansBlock.text.length > 20 ? `<div class="ana-line"><b>${esc(ansBlock.letter)} 为什么是答案：</b>${renderRichText(ansBlock.text)}</div>` : '',
@@ -895,9 +897,9 @@ function weekSummary() {
   }
   const rate = n ? Math.round((ok / n) * 100) : 0;
   let advice;
-  if (!n) advice = '这周还没开张。先做 10 道，把这周的账记上。';
-  else if (days <= 2) advice = `只练了 ${days} 天。备考这件事，频次比时长更要紧。`;
-  else if (rate < 60) advice = '正确率偏低，建议先放一放缓，把错题的解析逐条读完再练。';
+  if (!n) advice = '';
+  else if (days <= 2) advice = '明天可以先复习今天的错题，再练新题。';
+  else if (rate < 60) advice = '先看错题解析，再挑一个薄弱模块练习。';
   else if (rate < 80) advice = `正确率 ${rate}%，处在提分期。薄弱模块单独拉出来做专项。`;
   else advice = `正确率 ${rate}%，很稳。可以开始限时练整卷了。`;
   return { n, ok, rate, days, advice };
@@ -924,13 +926,15 @@ function renderUpdateBanner() {
   </div>`;
 }
 
+const DAILY_NEW_BATCH = 30;
+const REVIEW_BATCH = 15;
+
 function renderHome() {
   const today = todayCount();
   const goal = dailyGoal();
   const due = dueIds().length;
   const remain = dailyRemaining();
   const over = today > goal;
-  const shown = Math.min(today, goal);
   const pct = Math.min(100, Math.round((today / goal) * 100));
   const weak = weakPoints();
   const weakMod = weakestModule(5);
@@ -949,37 +953,37 @@ function renderHome() {
   const yd = yesterdayStat();
   const resume = loadSession();
 
+  const review = remain ? Math.min(reviewQuota(),remain) : Math.min(due,REVIEW_BATCH);
+  const fresh = Math.min(Math.max(0,remain-review),DAILY_NEW_BATCH);
+  const subjects = fresh>0 ? quotaFor(fresh,true).map(p=>p.subject.split('·').pop()).join('、') : '';
+  const progress = today || remain>DAILY_NEW_BATCH ? `已做 ${today} / ${goal} 题` : '已完成 0%';
   let title, sub, cta, act;
-  if (due > 0) {
-    // 有到期题时，今日任务 = 复习（最多 40%）+ 新题补足剩余额度，
-    // 标题按「还剩多少道 / 到期多少道」说清楚，别让人以为只能复习
-    const rq = reviewQuota();
-    title = remain > 0 ? `今天还剩 <em>${remain}</em> 道` : `复习 <em>${Math.min(due, 15)}</em> 道到期题`;
-    const tmr = reviewCountOn(1);
-    const st = streakDays();
-    // 把「还剩 18 道」拆开写，否则下面的「新题 15 道」和它看起来自相矛盾
-    const newN = Math.max(0, remain - rq);
-    sub = (remain > 0
-      ? (rq > 0 ? `= 复习 <b>${rq}</b> 道 + 新题 <b>${newN}</b> 道` : `今天要做 <b>${remain}</b> 道新题`)
-      : `到期 <b>${due}</b> 道`)
-      + (tmr > 0 ? ` · 明天还有 ${tmr} 道` : '')
-      + (st > 1 ? ` · 已连续 <b>${st}</b> 天` : '')
-      + ` · 弱项是<b>${esc(topWeak)}</b>`;
-    cta = remain > 0 ? '开始今日任务' : '开始复习';
-    act = remain > 0 ? 'daily-task' : 'review-train';
-  } else if (remain > 0) {
-    title = `今天还剩 <em>${remain}</em> 道`;
-    const rq = reviewQuota();
-    sub = (rq > 0 ? `= 复习 <b>${rq}</b> 道 + 新题 <b>${Math.max(0, remain - rq)}</b> 道` : `今天要做 <b>${remain}</b> 道新题`)
-      + ` · 从<b>${esc(topWeak)}</b>开始`;
-    cta = '开始做题';
+  if (review && fresh>0) {
+    title = `本轮练 <em>${review+fresh}</em> 道`;
+    sub = `复习 ${review} 道到期题 · ${esc(subjects)}新题 ${fresh} 道`;
+    cta = '开始今日练习';
+    act = 'daily-task';
+  } else if (review) {
+    title = `复习 <em>${review}</em> 道到期题`;
+    sub = remain ? '优先复习已到期的题目' : '今日目标已完成';
+    if (due>review) sub += ` · 共 ${due} 道到期`;
+    cta = '开始复习';
+    act = remain ? 'daily-task' : 'review-train';
+  } else if (remain) {
+    title = `${today ? '再练' : '先练'} <em>${fresh}</em> 道新题`;
+    sub = `${esc(subjects)} · ${weakMod||weak.length ? '重点练习'+esc(topWeak) : '轮换练习各个模块'}`;
+    cta = today ? '继续今日练习' : '开始今日练习';
     act = 'daily-task';
   } else {
-    title = '今天的任务完成了';
-    sub = `今天做了 <b>${today}</b> 题${over ? '，超额完成' : ''} · 明天继续`;
+    title = '今日目标已完成';
+    sub = over ? `超出目标 ${today-goal} 题，明天继续` : '可以回顾错题，也可以再练一组。';
     cta = '再练 10 题';
     act = 'extra-practice';
   }
+  const streak = streakDays();
+  const tomorrow = reviewCountOn(1);
+  if (tomorrow) sub += ` · 明天复习 ${tomorrow} 道`;
+  if (streak>1) sub += ` · 已连续 ${streak} 天`;
 
   return `
   <div class="topline">
@@ -987,16 +991,16 @@ function renderHome() {
     <span class="eyebrow" style="color:var(--text-3)">${new Date().toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' })}</span>
   </div>
   ${renderUpdateBanner()}
+  ${resume ? `<button class="continue-card home-resume" data-act="resume-session">
+    <span class="subject-ico">${iconFor('')}</span>
+    <span class="continue-main"><b class="continue-title">继续${resume.exam ? '考试' : '上次练习'}</b>
+      <span class="continue-sub">${esc(resume.title || resume.subject || '练习')} · 第 ${Math.min((Number(resume.idx)||0)+1,resume.ids.length)} / ${resume.ids.length} 题</span>
+    </span><span aria-hidden="true">›</span></button>` : ''}
   <section class="home-hero" data-act="${act}">
-    <div class="hero-kick">今天这一件事</div>
+    <div class="hero-kick">今日任务 <span>${progress}</span></div>
     <h1 class="hero-h1">${title}</h1>
     <div class="hero-sub">${sub}</div>
-    <div class="hero-bar"><i style="width:${pct}%"></i></div>
-    <div class="hero-barfoot">${remain > 0
-      ? `<span>今日任务 ${shown} / ${goal}</span><span>还差 ${goal - today} 题</span>`
-      : due > 0
-        ? `<span>到期 ${due} 道 · 约 ${Math.max(5, Math.round(due * 1.2))} 分钟</span><span>${reviewCountOn(1) > 0 ? `明天还有 ${reviewCountOn(1)} 道` : '今天的目标已完成'}</span>`
-        : `<span>今日 ${today} 题 · 目标已完成</span><span>✓</span>`}</div>
+    <div class="hero-bar" role="progressbar" aria-label="今日进度" aria-valuenow="${pct}" aria-valuetext="今日已做 ${today} 题，目标 ${goal} 题"><i style="width:${pct}%"></i></div>
     <button class="btn btn-primary btn-block hero-btn" data-act="${act}">${cta}</button>
   </section>
   ${weakMod ? `<button class="home-alt" data-act="weak" data-name="${esc(weakMod.name)}" style="margin-top:12px"><span>最弱的一块：<b>${esc(weakMod.name)} ${weakMod.pct}%</b><i class="due-sub">${weakMod.total} 题</i></span><span class="home-alt-r">专项练 ›</span></button>` : ''}
@@ -1005,10 +1009,10 @@ function renderHome() {
   <div class="quick-row three">
     <button class="quick-card" data-act="politics">
       <span class="quick-ico" style="background:var(--primary-soft);color:var(--primary)">${iconSvg('target', 18)}</span>
-      <span class="quick-main"><b>时政</b><i>${(() => { const n = S.politicsCount || 0; return n ? `${n} 篇 · 每周汇总` : '每周汇总'; })()}</i></span>
+      <span class="quick-main"><b>时政</b><i>${(() => { const n = S.politicsCount || 0; return n ? `${n} 篇 · 周更` : '每周汇总'; })()}</i></span>
     </button>
     <button class="quick-card" data-act="feishu">
-      <span class="quick-ico" style="background:var(--amber-soft);color:#9a6700">${iconSvg('book', 18)}</span>
+      <span class="quick-ico" style="background:var(--amber-soft);color:var(--missed-text)">${iconSvg('book', 18)}</span>
       <span class="quick-main"><b>资料库</b><i>讲义与知识点</i></span>
     </button>
     <button class="quick-card" data-act="exam-hub">
@@ -1016,9 +1020,17 @@ function renderHome() {
       <span class="quick-main"><b>模考</b><i>整卷 / 随机</i></span>
     </button>
   </div>
-  ${resume && (resume.ids || []).length >= 3 ? `<button class="continue-card" data-act="resume-session" style="width:100%;text-align:left;border:0;cursor:pointer"><div class="subject-ico">${iconFor('')}</div><div class="continue-main"><div class="continue-title">上次没做完：${esc(resume.title)}</div><div class="continue-sub">${esc(resume.subject || '')} · 第 ${Math.min(resume.idx + 1, resume.ids.length)} / ${resume.ids.length} 题 · 点击继续</div></div><span style="color:var(--text-3)">›</span></button>` : ''}
   ${(() => {
     const w = weekSummary();
+    const links = `<div class="home-week-foot">
+      <button data-act="stats">学习统计 ›</button>
+      <button data-act="report">学习报告 ›</button>
+    </div>`;
+    if (!w.n) return `<section class="home-week">
+      <div class="home-week-title">近期学习</div>
+      <p class="empty-goal">练完一题，查看近 7 天进度和正确率。</p>
+      ${links}
+    </section>`;
     const got = new Map(((S.stats && S.stats.last7) || [])
       .filter((x) => x && x.d)
       .map((x) => [String(x.d).slice(0, 10), x]));
@@ -1036,7 +1048,7 @@ function renderHome() {
       return `<div><span class="home-week-slot"><span class="home-week-bar" style="height:${h}px"></span></span><i>${esc(String(x.d).slice(5))}</i></div>`;
     }).join('')}</div>`;
     return `<div class="home-week">
-      <div class="home-week-head"><span class="home-week-title">本周学习报告</span><button class="home-week-more" data-act="report" style="border:0;background:transparent;cursor:pointer">完整报告 ›</button></div>
+      <div class="home-week-head"><span class="home-week-title">近 7 天学习</span></div>
       <div class="home-week-nums">
         <div class="home-week-num"><b>${w.n}</b><span>做题</span></div>
         <div class="home-week-num"><b>${w.rate}%</b><span>正确率</span></div>
@@ -1044,10 +1056,7 @@ function renderHome() {
       </div>
       ${bars}
       <div class="home-week-advice">${esc(w.advice)}</div>
-      <div class="home-week-foot">
-        <button data-act="stats">学习统计 ›</button>
-        <button data-act="report">学习报告 ›</button>
-      </div>
+      ${links}
     </div>`;
   })()}`;
 }
@@ -1222,41 +1231,58 @@ function renderLibrary() {
   const total = subj.questions ?? 0;
   const wrong = (S.stats && S.stats.wrong) || 0;
   const shortName = subject.split('·')[1] || subject;
+  const fmt=n=>(Number(n)||0).toLocaleString('zh-CN');
   const scopeTotal=groups.reduce((sum,g)=>sum+g.total,0);
   const scopeDone=groups.reduce((sum,g)=>sum+g.done,0);
   // 展开过的模块（二级标题默认收起，像粉笔那样点开再看）
   const openGroups = S.lib.openGroups || (S.lib.openGroups = {});
-  const openSubs = S.lib.openSubs || (S.lib.openSubs = {});
   return `
   <div class="topline"><span class="eyebrow">题库</span><div style="display:flex;align-items:center;gap:6px"><button class="icon-btn" data-act="search" aria-label="搜索题目">${iconSvg('search', 20)}</button><button class="profile-chip" data-act="profile">${esc(S.profile.examType)} · ${esc(S.profile.province)} ›</button></div></div>
-  <h1 class="page-title">刷题</h1>
   <div class="lib-head">
-    <div class="lib-head-sub">${esc(subject)} · 可练 ${total} 题${S.settings.recite ? '<span class="lib-head-note">背题只收有答案的客观题</span>' : ''}</div>
-    <div class="segmented seg-sm"><button class="${S.settings.recite ? '' : 'active'}" data-lib-mode="do">做题</button><button class="${S.settings.recite ? 'active' : ''}" data-lib-mode="recite">背题</button></div>
+    <h1 class="lib-title">按模块练习</h1>
+    <div class="segmented seg-sm" role="group" aria-label="练习方式">
+      <button class="${S.settings.recite ? '' : 'active'}" data-lib-mode="do" aria-pressed="${!S.settings.recite}">做题</button>
+      <button class="${S.settings.recite ? 'active' : ''}" data-lib-mode="recite" aria-pressed="${!!S.settings.recite}">背题</button>
+    </div>
   </div>
-  <div class="card-sub" style="margin:0 0 10px">库内去重 ${subj.unique ?? total} 题 · 未屏蔽 ${subj.unblocked ?? total} 题 · 可用套卷 ${subj.papers || 0} 份 · 已做 ${subj.done || 0} 题</div>
-  <div class="chips nowrap" style="margin-bottom:10px">${subs.map((s) => `<button class="chip ${s.subjectName === subject ? 'active' : ''} ${notInScheme(s.subjectName) ? 'dim' : ''}" data-lib-subject="${esc(s.subjectName)}">${esc(s.subjectName)}</button>`).join('')}</div>
-  <div class="section-head"><h2 class="section-title">${esc(shortName)}模块</h2><span class="module-count">已做 ${scopeDone} / ${scopeTotal} 题</span></div>
-  ${libraryFilters()}
+  ${S.settings.recite ? '<div class="lib-head-note">背题只收有答案的客观题，实际题量可能少于下方统计。</div>' : ''}
+  <div class="lib-filters">
+    <div class="chips" role="group" aria-label="科目">${subs.map((s) => `<button class="chip ${s.subjectName === subject ? 'active' : ''} ${notInScheme(s.subjectName) ? 'dim' : ''}" aria-pressed="${s.subjectName===subject}" data-lib-subject="${esc(s.subjectName)}">${esc(s.subjectName)}</button>`).join('')}</div>
+    ${libraryFilters()}
+  </div>
+  <details class="lib-details">
+    <summary class="lib-summary"><span>本范围已做 <b>${fmt(scopeDone)}</b> / ${fmt(scopeTotal)} 题</span><span class="lib-info">题量说明</span></summary>
+    <div class="lib-head-sub">
+      <b>${esc(subject)} · ${S.lib.allYears ? '全部可练' : '近十年真题'}</b>
+      <p>${S.lib.allYears ? '包含其他年份和模拟题。' : '只统计近十年的真题，不含模拟题。'}各模块显示已做题数和可练题数。</p>
+      <p>全科可练 ${fmt(total)} 题，已做 ${fmt(subj.done)} 题，可用套卷 ${fmt(subj.papers)} 份。</p>
+      <p>题库去重后 ${fmt(subj.unique ?? total)} 题，未屏蔽 ${fmt(subj.unblocked ?? total)} 题。缺少有效答案等无法练习的题目不计入可练数。</p>
+    </div>
+  </details>
   ${!scopeTotal?'<div class="card-sub">当前范围没有可练题目，请切换练习范围。</div>':''}
-  <div class="card module-card">
-    ${groups.map((g, i) => {
+  <div class="card module-card library-modules">
+    ${groups.map((g) => {
       const dn = g.done;
       const pct = g.total ? Math.min(100, Math.round((dn / g.total) * 100)) : 0;
       const subs2 = (g.subs || []).filter((x) => x.total > 0 && x.name !== '全部');
       const open = !!openGroups[g.group];
       const caret = subs2.length
-    ? `<button class="module-caret ${open ? 'open' : ''}" data-toggle-group="${esc(g.group)}" aria-label="${open ? '收起' : '展开'}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5.5 16 12l-7 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`
+    ? `<button class="module-caret ${open ? 'open' : ''}" data-act="group" data-toggle-group="${esc(g.group)}" aria-expanded="${open}" aria-label="${open ? '收起' : '展开'}${esc(g.group)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5.5 16 12l-7 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`
     : '<span class="module-caret ghost"></span>';
-      return `<div class="module-row" data-act="group" data-group="${esc(g.group)}" data-sub="全部">${caret}<div class="module-no">${String(i + 1).padStart(2, '0')}</div><div class="module-name">${esc(g.group)}</div><div class="module-count ${dn ? 'has' : ''}">${dn}/${g.total}</div><div class="module-bar"><i style="width:${pct}%"></i></div></div>${open ? subs2.map((x) => {
-        const sd = x.done;
-        return `<div class="module-row sub" data-act="group" data-group="${esc(g.group)}" data-sub="${esc(x.name)}"><span class="module-caret ghost"></span><div class="module-name">${esc(x.name)}</div><div class="module-count ${sd ? 'has' : ''}">${sd}/${x.total}</div></div>`;
-      }).join('') : ''}`;
+      return `<div class="module-row">${caret}
+        <button class="module-start" data-act="group" data-group="${esc(g.group)}" data-sub="全部">
+          <span class="module-name">${esc(g.group)}</span>
+          <span class="module-count ${dn ? 'has' : ''}">${fmt(dn)} / ${fmt(g.total)}</span>
+          <span class="module-bar" aria-hidden="true"><i style="width:${pct}%"></i></span>
+        </button>
+      </div>${open ? subs2.map((x) => `<button class="module-row sub" data-act="group" data-group="${esc(g.group)}" data-sub="${esc(x.name)}">
+        <span class="module-name">${esc(x.name)}</span><span class="module-count ${x.done ? 'has' : ''}">${fmt(x.done)} / ${fmt(x.total)}</span>
+      </button>`).join('') : ''}`;
     }).join('') || '<div class="empty-state">暂无专项数据</div>'}
   </div>
   <div class="stats-row three" style="margin-top:14px">
-    <button class="stat stat-link" data-act="wrong-train"><span class="stat-ico" style="background:var(--primary-soft);color:var(--primary)">${iconSvg('repeat', 18)}</span><span class="stat-txt"><b>错题再练</b><span>${wrong} 道待巩固</span></span></button>
-    <button class="stat stat-link" data-act="library-exam"><span class="stat-ico" style="background:var(--amber-soft);color:#9a6700">${iconSvg('timer', 18)}</span><span class="stat-txt"><b>随堂测</b><span>10 题 · 限时</span></span></button>
+    <button class="stat stat-link" ${wrong ? 'data-act="wrong-train"' : 'data-review-tab="wrong"'}><span class="stat-ico" style="background:var(--primary-soft);color:var(--primary)">${iconSvg('repeat', 18)}</span><span class="stat-txt"><b>${wrong?'错题再练':'错题本'}</b><span>${wrong ? wrong+' 道待巩固':'查看错题'}</span></span></button>
+    <button class="stat stat-link" data-act="library-exam"><span class="stat-ico" style="background:var(--amber-soft);color:var(--missed-text)">${iconSvg('timer', 18)}</span><span class="stat-txt"><b>随堂测</b><span>10 题 · 限时</span></span></button>
     <button class="stat stat-link" data-act="subject-random"><span class="stat-ico" style="background:var(--green-soft);color:var(--green)">${iconSvg('shuffle', 18)}</span><span class="stat-txt"><b>随机 20 题</b><span>本${esc(shortName)} · 不计时</span></span></button>
   </div>
   <button class="paper-entry" data-act="papers">
@@ -1587,7 +1613,7 @@ function renderPapers(opts = {}) {
 
 /* ---------- 回顾 ---------- */
 function itemShape(x, kind) {
-  return { paperId:x.paperId??x.paper_id??null,blocked:!!x.blocked,questionId: x.questionId || x.question_id || x.id, content: x.content || x.prompt || '', subject: x.subject || '', chapter: x.chapter || '', note: x.note || '', time: x.time || '', answer: x.answer == null ? '' : String(x.answer), myAnswer: x.myAnswer == null ? '' : String(x.myAnswer), available: x.available !== false, costMs: x.costMs == null ? (x.cost_ms == null ? null : x.cost_ms) : x.costMs };
+  return { paperId:x.paperId??x.paper_id??null,blocked:!!x.blocked,questionId: x.questionId || x.question_id || x.id, content: x.content || x.prompt || '', subject: x.subject || '', chapter: x.chapter || '', note: x.note || '', time: x.time || '', type:x.type, answerIndex:x.answerIndex, answer: x.answer == null ? '' : String(x.answer), myAnswer: x.myAnswer == null ? '' : String(x.myAnswer), available: x.available !== false, costMs: x.costMs == null ? (x.cost_ms == null ? null : x.cost_ms) : x.costMs };
 }
 let reviewRequest = 0;
 async function loadReview(tab, preserve = false) {
@@ -1621,23 +1647,17 @@ async function loadReview(tab, preserve = false) {
 }
 // 错题列表里补一行「你选了 X · 正确答案 Y」——复习时最想回忆的就是这个
 function answerHint(r) {
-  const mine = String(r.myAnswer == null ? '' : r.myAnswer).trim();
-  const right = String(r.answer == null ? '' : r.answer).trim();
-  const letter = (v) => {
-    if (!v) return '';
-    if (/^[A-H]$/i.test(v)) return v.toUpperCase();
-    if (/^\d+(,\d+)*$/.test(v)) return v.split(',').map((x) => 'ABCDEFGH'[Number(x)] || '').join('');
-    return v;
-  };
-  const m = letter(mine);
-  const a = letter(right);
-  if (!m && !a) return '';
-  const mineCls = m && a && m === a ? 'ok' : 'bad';
-  let out = '';
-  if (m) out += `<span class="tag ${mineCls}">你选了 ${esc(m)}</span>`;
-  else out += '<span class="tag">未作答</span>';
-  if (a) out += `<span class="tag ok">正确答案 ${esc(a)}</span>`;
-  return out;
+  const mine = answerToLetters({answer:r.myAnswer});
+  const right = answerToLetters(r) || (Number.isInteger(r.answerIndex) ? 'ABCDEFGH'[r.answerIndex] : '');
+  if (!mine && !right) return '';
+  const multi = [2,3].includes(+r.type) || right?.length>1;
+  const missing = mine && right && multi ? [...right].filter(c=>!mine.includes(c)) : [];
+  const extra = mine && right ? [...mine].filter(c=>!right.includes(c)) : [];
+  const mineClass = extra.length ? 'bad' : right ? 'ok' : '';
+  return (mine ? `<span class="tag ${mineClass}">你选了 ${mine}</span>` : '<span class="tag">未记录选项</span>') +
+    (missing.length ? `<span class="tag warn">漏选 ${missing.join('、')}</span>` : '') +
+    (extra.length && multi ? `<span class="tag bad">错选 ${extra.join('、')}</span>` : '') +
+    (right ? `<span class="tag ok">正确答案 ${right}</span>` : '');
 }
 
 /** 批改记录页：分数趋势 + 列表回看（批改全文存在 IndexedDB essays 里，离线可查） */
@@ -1672,13 +1692,51 @@ function openEssayDetail(id) {
     <div class="grade-view"><div class="grade-view-t">我的作答</div><div class="grade-view-b">${ans}</div></div>
     <div class="grade-view"><div class="grade-view-t">批改</div><div class="grade-view-b">${body}</div></div>`);
 }
+function reviewSetting() {
+  const on = S.settings.dropFixed!==false;
+  return `<div class="training-foot"><span>做对的题自动移出错题本</span>
+    <button class="switch ${on ? 'on' : ''}" role="switch" aria-checked="${on}" data-drop-fixed aria-label="做对的题自动移出错题本"><i></i></button></div>`;
+}
+
+function emptyReview(tab, hasHistory) {
+  const filtered=tab==='wrong' && !!S.review.chapter;
+  const [title,detail]=tab==='fav' ? ['还没有收藏','在答题页点“收藏”，以后就能从这里回看题目。'] :
+    tab==='notes' ? ['还没有笔记','在答题页点“笔记”，把解题思路记在题目旁。'] :
+    filtered ? ['这个模块暂无可练的错题','清除筛选后，可以查看其他模块的错题。'] :
+    hasHistory ? ['暂无可复练的错题','以下题目暂不可练，原作答记录仍然保留。'] :
+    ['还没有错题','答错的题会自动收在这里。<br>先去题库选个模块，练几道试试。'];
+  return `<section class="empty-note">
+    <div class="empty-ico" aria-hidden="true">${iconSvg(tab==='fav'?'flag':'book',25)}</div>
+    <h2>${title}</h2><p>${detail}</p>
+    ${filtered ? '<button class="btn btn-primary btn-block" data-act="review-chap" data-c="">清除筛选</button>'
+      : '<button class="btn btn-primary btn-block" data-act="review-library">去题库练习</button>'}
+    ${tab==='wrong' ? reviewSetting() : ''}
+  </section>`;
+}
+
+function reviewTraining(shown) {
+  const available = shown.filter(r=>r.available!==false && r.questionId!=null);
+  if (!available.length) return emptyReview('wrong',shown.length>0);
+  const ids = new Set(available.map(r=>String(r.questionId)));
+  const due = dueIds().filter(id=>ids.has(String(id))).length;
+  const extra = shown.length-available.length;
+  const label = S.review.chapter ? `「${esc(S.review.chapter)}」` : '错题本';
+  return `<section class="training-card">
+    <div class="training-title">${due ? '今日复习' : '错题训练'}</div>
+    <div class="training-sub">${label}可练 <b>${available.length}</b> 道 · ${dueLine(available)}
+      ${extra ? `<span> · 另有 ${extra} 道暂不可练</span>` : ''}</div>
+    <button class="btn btn-primary btn-block" data-act="wrong-train">${due ? `开始今日复习（${Math.min(due,REVIEW_BATCH)} 道）` : '开始训练'}</button>
+    ${reviewSetting()}
+  </section>`;
+}
+
 function renderReview() {
   const tab = S.review.tab;
   const tabs = [['wrong', '错题'], ['fav', '收藏'], ['notes', '笔记'], ['essay', '批改']];
   const head = `
   <div class="topline"><span class="eyebrow">回顾</span></div>
-  <h1 class="page-title">把错题变成会的题</h1>
-  <div class="segmented">${tabs.map(([k, t]) => `<button class="seg ${tab === k ? 'active' : ''}" data-review-tab="${k}">${t}</button>`).join('')}</div>`;
+  <h1 class="page-title">复习与收藏</h1>
+  <div class="segmented">${tabs.map(([k, t]) => `<button class="seg ${tab === k ? 'active' : ''}" data-review-tab="${k}" aria-pressed="${tab===k}">${t}</button>`).join('')}</div>`;
   if (tab === 'essay') return head + essayBlock();
   const raw = tab === 'wrong' ? S.review.data.wrong : tab === 'fav' ? S.review.data.fav : S.review.data.notes;
   // 同一道题可能在多套卷里都做错过 -> 按 questionId 去重，只留最近一条
@@ -1700,25 +1758,19 @@ function renderReview() {
   const chapList = [...chapCount.entries()].filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1]).slice(0, 6);
   if (S.review.chapter && (chapList.length < 2 || !chapList.some(([c]) => c === S.review.chapter))) S.review.chapter = '';
   const shown = tab === 'wrong' && S.review.chapter ? list.filter((it) => (it.chapter || '') === S.review.chapter) : list;
-  // 到期数也要跟着过滤，否则会出现「到期 6 道」但列表里只有 3 道
-  const listIds = new Set(shown.filter(r=>r.available!==false).map((it) => String(it && (it.questionId != null ? it.questionId : it.question_id))));
-  const dueN = tab === 'wrong' ? dueIds().filter((id) => listIds.has(String(id))).length : dueIds().length;
   const chapChips = tab === 'wrong' && chapList.length > 1
-    ? `<div class="chips chap-chips"><button class="chip ${!S.review.chapter ? 'active' : ''}" data-act="review-chap" data-c="">全部 ${list.length}</button>${chapList.map(([c, n]) => `<button class="chip ${S.review.chapter === c ? 'active' : ''}" data-act="review-chap" data-c="${esc(c)}">${esc(c)} ${n}</button>`).join('')}</div>`
+    ? `<div class="chips chap-chips"><button class="chip ${!S.review.chapter ? 'active' : ''}" data-act="review-chap" data-c="" aria-pressed="${!S.review.chapter}">全部 ${list.length}</button>${chapList.map(([c, n]) => `<button class="chip ${S.review.chapter === c ? 'active' : ''}" data-act="review-chap" data-c="${esc(c)}" aria-pressed="${S.review.chapter===c}">${esc(c)} ${n}</button>`).join('')}</div>`
     : '';
-  // 全部错题（跨科目）与当前组合口径的题数会不一样：换个档案后，别的科目的错题被藏起来了。
-  // 不解释清楚就会出现「我的说 62 道、错题本说 25 道」的割裂感，这里直接说明差额去哪了。
-  const allWrong = Number(S.stats && S.stats.wrong) || 0;
-  const otherWrong = !S.review.chapter && allWrong > shown.length ? allWrong - shown.length : 0;
-  const otherHint = otherWrong > 0 ? `<i class="wrong-other">其中 ${otherWrong} 道不在当前考试组合里，也一起列出来了</i>` : '';
+  const training = tab==='wrong' ? reviewTraining(shown) : '';
+  if (!shown.length) return head+chapChips+(training||emptyReview(tab,false));
   return `${head}
   ${chapChips}
-  ${tab === 'wrong' ? `<section class="training-card"><div class="training-title">${dueN ? '今日复习' : '错题训练'}</div><div class="training-sub">${dueN ? `到期 <b>${dueN}</b> 道 · ${S.review.chapter ? `「${esc(S.review.chapter)}」共 ` : '错题本共 '}${shown.length} 道 · ${dueLine(shown)}` : `${S.review.chapter ? `「${esc(S.review.chapter)}」` : '错题本'} <b>${shown.length}</b> 道 · ${dueLine(shown)}`}${otherHint}</div><button class="btn btn-primary btn-block" data-act="wrong-train">${dueN ? `开始今日复习（${Math.min(dueN, 15)} 道）` : '开始训练'}</button><div class="training-foot"><span>做对的题自动移出错题本</span><button class="switch ${S.settings.dropFixed !== false ? 'on' : ''}" data-drop-fixed aria-label="做对的题自动移出错题本"><i></i></button></div></section>` : ''}
+  ${training}
   ${tab === 'notes' && list.length ? `<button class="btn btn-ghost btn-block" style="margin-bottom:10px" data-act="note-search">搜索笔记</button>` : ''}
   <div class="card list-card">
-    ${shown.length ? shown.map((r) => `<div class="list-item" data-act="open-q" data-id="${esc(r.questionId)}" data-paper="${esc(r.paperId||'')}">
+    ${shown.map((r) => `<div class="list-item" data-act="open-q" data-id="${esc(r.questionId)}" data-paper="${esc(r.paperId||'')}">
       <div class="list-main"><div class="item-snippet">${r.available===false?'<span class="tag">'+(r.blocked?'仅回看':'已下架')+'</span> ':''}${esc(snippetText(r))}</div>
-      <div class="item-bottom"><span class="tag">${esc(r.subject || '')}</span><span class="tag">${esc(r.chapter || '')}</span>${r.note ? `<span class="tag ok">有笔记</span>` : ''}${tab === 'wrong' ? answerHint(r) : ''}${r.costMs ? `<span class="tag">用时 ${esc(fmtCost(r.costMs))}</span>` : ''}</div></div></div>`).join('') : `<div class="empty-state">${S.review.chapter ? `「${esc(S.review.chapter)}」下没有${tab === 'wrong' ? '错题' : '内容'}` : `暂无${tab === 'wrong' ? '错题' : tab === 'fav' ? '收藏' : '笔记'}`}<br><span class="muted">去刷题后会自动出现在这里</span></div>`}
+      <div class="item-bottom"><span class="tag">${esc(r.subject || '')}</span><span class="tag">${esc(r.chapter || '')}</span>${r.note ? `<span class="tag ok">有笔记</span>` : ''}${tab === 'wrong' ? answerHint(r) : ''}${r.costMs ? `<span class="tag">用时 ${esc(fmtCost(r.costMs))}</span>` : ''}</div></div></div>`).join('')}
   </div>`;
 }
 
@@ -1908,11 +1960,12 @@ function renderExamResult() {
     const status = a?.lost ? '旧档未保存选项' : fb?.ok === null ? (grading.questionKind(q) === 'subjective' ? '待批改' : '不计分') : isBlank(a) ? '未答' : fb?.ok ? '正确' : '错误';
     const color = status === '正确' ? 'var(--green)' : status === '错误' ? 'var(--red)' : 'var(--text-3)';
     const costTxt = costs[i] ? fmtTime(Math.round(costs[i] / 1000)) : '—';
-    const opts = optionsOf(q).map((o, j) => {
-      const correct = (fb?.correct || []).includes(j);
-      const picked = selArr(a?.selected).includes(j);
-      const cls = correct ? 'correct' : picked && fb?.ok != null ? 'wrong' : '';
-      return `<div class="result-opt ${cls}"><b>${'ABCDEFGH'[j]}</b> ${renderOption(optRich(q, o, j))}${picked ? ' · 你的选择' : ''}${correct ? ' · 正确答案' : ''}</div>`;
+    const options = optionsOf(q);
+    const review = grading.choiceFeedback({...fb,selected:a?.lost ? [] : a?.selected},options.length,isMultiOf(q));
+    const opts = options.map((o, j) => {
+      const {cls,label,picked} = review.options[j];
+      const state = [picked ? '你的选择' : '',label!=='你的选择' ? label : ''].filter(Boolean);
+      return `<div class="result-opt ${cls}"><b>${'ABCDEFGH'[j]}</b> ${renderOption(optRich(q, o, j))}${state.map(t=>' · '+t).join('')}</div>`;
     }).join('');
     return `<details class="card result-q" style="margin-bottom:8px">
       <summary style="cursor:pointer;list-style:none"><div class="paper-top"><span class="tag">第 ${it.number || i + 1} 题</span>${q.kp ? `<span class="tag kp">${esc(q.kp)}</span>` : ''}${fgSet.has(i) ? '<span class="tag flag">待定</span>' : ''}<span class="tag" style="color:${color}">${status}</span><span class="tag">${costTxt}</span></div><div class="subject-title" style="margin-top:8px">${esc(String(q.content || '').replace(/\s+/g, ' ').slice(0, 70))}${String(q.content || '').length > 70 ? '…' : ''}</div></summary>
@@ -2424,7 +2477,7 @@ async function refreshPolitics(){
         try{localStorage.setItem('sg_politics_cache',JSON.stringify(combined));}catch{/* 本轮仍可读 */}
         S.politicsCount=combined.items.length;
         const label=document.querySelector('#view [data-act="politics"] .quick-main i');
-        if(S.tab==='home'&&label)label.textContent=S.politicsCount+' 篇 · 每周汇总';
+        if(S.tab==='home'&&label)label.textContent=S.politicsCount+' 篇 · 周更';
         return combined;
       }catch{ /* 逐个尝试，旧内容保持可读 */ }
       finally{clearTimeout(timer);}
@@ -3514,7 +3567,7 @@ function renderAiStructured(text) {
 }
 // 第 1 题的「上一题」应当禁用——点了没反应会让人以为卡了
 function prevBtn() {
-  const dis = S.practice.idx === 0 ? ' disabled style="opacity:.45"' : '';
+  const dis = S.practice.idx === 0 ? ' disabled' : '';
   return `<button class="btn btn-ghost" data-prev${dis}>上一题</button>`;
 }
 
@@ -3528,13 +3581,21 @@ function renderMaterial(q) {
   const hasImg = /<img\b/i.test(String(q.material));
   // 纯图材料（资料分析的图表、图形推理的九个图）文字长度为 0，
   // 以前会写「给定材料 0 字」，看着像没加载出来 —— 改成「图表」。
-  const meta = chars > 0
-    ? `${chars} 字${chars > 420 ? ' · 框内可滚动' : ''}`
-    : (hasImg ? '图表' : '');
-  return `<div class="q-material${chars > 420 ? ' tall' : ''}">
-    <div class="q-material-head">给定材料${meta ? `<span class="q-material-meta">${meta}</span>` : ''}</div>
-    <div class="q-material-body">${safeHtml(q.material)}</div>
+  const tall = chars > 420;
+  const meta = chars ? `${chars} 字` : hasImg ? '图表' : '';
+  return `<div class="q-material${tall ? ' tall' : ''}">
+    <div class="q-material-head">给定材料${meta ? `<span class="q-material-meta">${meta}</span>` : ''}
+      ${tall ? '<button type="button" data-material-toggle aria-expanded="false" aria-label="展开材料">展开</button>' : ''}</div>
+    <div class="q-material-body"${tall ? ' tabindex="0" role="region" aria-label="给定材料，可滚动阅读"' : ''}>${safeHtml(q.material)}</div>
   </div>`;
+}
+
+function expandMaterial(button, expanded) {
+  const box = button.closest('.q-material');
+  box.classList.toggle('expanded',expanded);
+  button.setAttribute('aria-expanded',String(expanded));
+  button.textContent = expanded ? '收起' : '展开';
+  button.setAttribute('aria-label',button.textContent+'材料');
 }
 
 // 题型标签：以前一律写死「单项选择」，多选题、判断题都跟着错标。
@@ -3549,27 +3610,44 @@ function typeTagOf(q) {
 }
 /** 题后参照统计（本地口径）：考点上的历史正确率 + 这道题的易错项。
  *  注意措辞是「你」，不是「全站」——离线题库只有本机数据。 */
-function refStatLine(ref) {
+function refStatLine(ref, feedback) {
   if (!ref) return '';
   const parts = [];
   if (ref.kp && ref.kp.n) {
     const pct = Math.round((ref.kp.ok / ref.kp.n) * 100);
     parts.push(`考点 <b>${esc(ref.kp.name)}</b> · 你在这个考点正确率 <b>${pct}%</b>（${ref.kp.n} 题）`);
   }
-  if (ref.q && ref.q.wrong > 0 && ref.q.top != null) {
+  if (ref.q && ref.q.wrong > 0 && Number.isInteger(ref.q.top) && ref.q.top>=0 && ref.q.top<8 &&
+      feedback?.correct?.length && !feedback.correct.includes(ref.q.top)) {
     parts.push(`易错项 <b>${'ABCDEFGH'[ref.q.top]}</b>（你 ${ref.q.topN} 次选了它）`);
   }
   if (!parts.length) return '';
   return `<div class="ref-stat">${parts.join(' · ')}</div>`;
 }
-function renderQuestionBlock(q, fb) {
+const optionLetters = values=>values.map(i=>'ABCDEFGH'[i]).join('、');
+
+function renderVerdict(fb, view, cost) {
+  const {selected,correct,missed,extra}=view;
+  const partial = fb.ok===false && missed.length && !extra.length;
+  const tone = fb.ok==null ? 'neutral' : fb.ok ? 'ok' : partial ? 'partial' : 'no';
+  const title = fb.ok==null ? '无法判分 · 答案缺失或与选项不符' : fb.ok ? '答对了' :
+    !selected.length ? '未作答' : [
+      extra.length ? '错选了 '+optionLetters(extra) : '',
+      missed.length ? '漏选了 '+optionLetters(missed) : '',
+    ].filter(Boolean).join('，') || '未答对';
+  return `<div class="feedback ${tone}" role="status">
+    <div class="fb-heading"><strong class="fb-title">${title}</strong>${cost>0 ? `<span class="fb-cost">用时 ${fmtCost(cost)}</span>` : ''}</div>
+    <div class="fb-compare"><span>你的选择 <b>${optionLetters(selected)||'—'}</b></span>
+      <span>正确答案 <b>${optionLetters(correct)||'见解析'}</b></span>${fb.slow ? '<span class="tag warn">比平时慢</span>' : ''}</div>
+  </div>`;
+}
+
+function renderQuestionBlock(q, fb, view = grading.choiceFeedback(fb,optionsOf(q).length,isMultiOf(q))) {
   const P = S.practice;
   const options = optionsOf(q);
   const opts = options.map((o, i) => {
-    const correct = (fb?.correct || []).includes(i);
-    const picked = (fb?.selected || []).includes(i);
-    const cls = correct ? 'correct' : picked && fb?.ok != null ? 'wrong' : '';
-    return `<div class="option static ${cls}"><span class="key">${'ABCDEFGH'[i]}</span><span class="txt">${renderOption(optRich(q, o, i))}</span>${correct ? '<span class="opt-note">正确答案</span>' : picked ? '<span class="opt-note">你的选择</span>' : ''}</div>`;
+    const {cls,label} = view.options[i];
+    return `<div class="option static ${cls}"><span class="key">${'ABCDEFGH'[i]}</span><span class="txt">${renderOption(optRich(q, o, i))}</span>${label ? `<span class="opt-note">${label}</span>` : ''}</div>`;
   }).join('');
   const tagText = typeTagOf(q, options);
   const stemHtml = blankify(q.contentHtml
@@ -3590,8 +3668,35 @@ function blankify(html) {
   return out;
 }
 
+// 选项、收藏或解析更新会重绘整题，保留同一道材料的阅读位置和键盘焦点。
+let renderedQuestion;
 function renderPractice() {
-  const P = S.practice; const q = currentQ(); if (!q) return;
+  const P=S.practice, q=currentQ();
+  if (!q) return;
+  const body=$('#p-body'), acts=$('#p-actions');
+  const same=renderedQuestion===q;
+  const old=same && body.querySelector('.q-material.tall');
+  const expanded=old && old.classList.contains('expanded');
+  const scroll=old && old.querySelector('.q-material-body').scrollTop;
+  const focused=same && document.activeElement?.matches('[data-opt]') ? Number(document.activeElement.dataset.opt) : -1;
+  paintPractice(P,q,body,acts);
+  renderedQuestion=q;
+  acts.dataset.count=String(acts.childElementCount);
+  const material=body.querySelector('[data-material-toggle]');
+  if (material && expanded) expandMaterial(material,true);
+  if (material && scroll) body.querySelector('.q-material-body').scrollTop=scroll;
+  if (!same) body.scrollTop=0;
+  if (focused>=0) body.querySelectorAll('[data-opt]')[focused]?.focus({preventScroll:true});
+}
+
+function reviewActions(P,q) {
+  const faved = S.favIds?.has(String(q.id)) || false;
+  return `${prevBtn()}<button class="btn btn-ghost" data-act="fav-toggle" aria-pressed="${faved}">${faved?'已收藏':'收藏'}</button>
+    <button class="btn btn-ghost" data-act="note-edit">笔记</button>
+    <button class="btn btn-primary" data-next>${P.idx >= P.qs.length - 1 ? '完成本轮' : '下一题'}</button>`;
+}
+
+function paintPractice(P,q,body,acts) {
   const answeredCount = Object.values(P.answers || {}).filter((a) => hasSel(a.selected)).length;
   $('#p-count').textContent = `${P.idx + 1} / ${P.qs.length}`;
   $('#p-bar').style.width = `${((P.exam ? answeredCount : P.idx + (P.confirmed ? 1 : 0)) / P.qs.length) * 100}%`;
@@ -3599,7 +3704,7 @@ function renderPractice() {
   $('#p-timer').style.color = P.exam && P.remaining <= 60 ? 'var(--red)' : '';
   const flagEl = $('#p-flag-btn');
   if (flagEl) flagEl.classList.toggle('on', !!(P.flagged || {})[P.idx]);
-  const body = $('#p-body'); const acts = $('#p-actions');
+  if (flagEl) flagEl.setAttribute('aria-pressed',String(!!P.flagged?.[P.idx]));
   const options = optionsOf(q);
   // 背题模式：不答题，直接连题带解析一起看。答案从 /api/question 取（按题干缓存），
   // 拿不到就退化成「只有题干 + 解析」，不影响阅读。
@@ -3615,7 +3720,7 @@ function renderPractice() {
     }
     const fb = grading.checkAnswer({ ...q, ...q.__ans }, []);
     body.innerHTML = `<div class="card-sub" style="margin:-4px 0 10px;color:var(--brand)">背题模式 · 直接看答案和解析${qCostOf(P.idx) > 0 ? ` · 用时 ${fmtCost(qCostOf(P.idx))}` : ''}</div>${renderQuestionBlock(q, fb)}${renderAnalysisBlock(q, fb, '<button class="btn btn-ghost btn-sm" data-act="similar">同考点再练</button><button class="btn btn-ghost btn-sm" data-act="correction">纠错</button>', qCostOf(P.idx))}`;
-    acts.innerHTML = `${prevBtn()}<button class="btn btn-ghost" data-act="fav-toggle">收藏</button><button class="btn btn-ghost" data-act="note-edit">笔记</button><button class="btn btn-primary" data-next>${P.idx >= P.qs.length - 1 ? '完成本轮' : '下一题'}</button>`;
+    acts.innerHTML = reviewActions(P,q);
     return;
   }
   if (P.exam || !P.confirmed) {
@@ -3623,7 +3728,7 @@ function renderPractice() {
     const multi = isMultiOf(q);
     const judge = grading.questionKind(q) === 'judge';
     // 考试时最容易看错题型：多选/判断必须在题号下面一眼能看到，不能只靠一个小灰标签
-    const typeBadge = grading.questionKind(q) === 'variable' ? '<span class="tag multi">不定项选择</span>' : multi ? '<span class="tag multi">多选 · 答案不止一个</span>' : judge ? '<span class="tag judge">判断题</span>' : '';
+    const typeBadge = `<span class="tag${multi ? ' multi' : judge ? ' judge' : ''}">${typeTagOf(q)}</span>`;
     // 真题 / 模拟：标题里带「模拟」的算模拟卷，其余（含考生回忆版）都算真题
     const paperName = String(q.paperName || P.title || '');
     const mockBadge = /模拟/.test(paperName)
@@ -3634,10 +3739,10 @@ function renderPractice() {
     const hint = multi ? `<div class="q-hint ${P.exam ? 'exam' : ''}">${P.exam ? '请选择全部正确选项，漏选或多选不得分' : '请选择全部正确选项，再点「确认答案」'}</div>` : '';
     const faved = S.favIds && S.favIds.has(String(q.id));
     const tools = `<div class="q-tools"><button class="link-sm ${faved ? 'on' : ''}" data-act="fav-toggle" aria-pressed="${faved}">${faved ? '★ 已收藏' : '☆ 收藏'}</button><button class="link-sm" data-act="note-edit">✎ 笔记</button></div>`;
-    body.innerHTML = `<div class="q-meta">${typeBadge}${mockBadge}<span class="tag">${esc(q.chapter || '')}</span><span class="tag">${typeTagOf(q, options)}</span>${q.difficulty > 0 ? `<span class="tag">难度 ${q.difficulty}</span>` : ''}${P.exam ? '<span class="tag warn">考试</span>' : ''}</div><div class="q-stem">${q.sourceTag ? `<span class="q-src">${esc(q.sourceTag)}</span>` : ''}${safeHtml(blankify(q.contentHtml || esc(q.content || '')))}</div>${renderMaterial(q)}${hint}${options.map((o, i) => `<button class="option ${picked.includes(i) ? 'selected' : ''}" data-opt="${i}"><span class="key">${'ABCDEFGH'[i]}</span><span class="txt">${renderOption(optRich(q, o, i))}</span></button>`).join('')}${options.length ? '' : gradeBox(q)}${P.exam ? '' : tools}`;
+    body.innerHTML = `<div class="q-meta">${mockBadge}<span class="tag">${esc(q.chapter || '')}</span>${typeBadge}${q.difficulty > 0 ? `<span class="tag">难度 ${q.difficulty}</span>` : ''}${P.exam ? '<span class="tag warn">考试</span>' : ''}</div><div class="q-stem">${q.sourceTag ? `<span class="q-src">${esc(q.sourceTag)}</span>` : ''}${safeHtml(blankify(String(q.contentHtml || esc(q.content || '')).replace(TYPE_PREFIX,'')))}</div>${renderMaterial(q)}${hint}${options.map((o, i) => `<button class="option ${picked.includes(i) ? 'selected' : ''}" data-opt="${i}" aria-pressed="${picked.includes(i)}"><span class="key">${'ABCDEFGH'[i]}</span><span class="txt">${renderOption(optRich(q, o, i))}</span></button>`).join('')}${options.length ? '' : gradeBox(q)}${P.exam ? '' : tools}`;
     if (P.exam) acts.innerHTML = `${prevBtn()}<button class="btn btn-primary" data-next>${P.idx >= P.qs.length - 1 ? '交卷' : '下一题'}</button>`;
-    else if (options.length) acts.innerHTML = `${prevBtn()}<button class="btn btn-primary" data-confirm ${hasSel(P.selected) ? '' : 'disabled style="opacity:.45"'}>确认答案</button>`;
-    else acts.innerHTML = `${prevBtn()}<button class="btn btn-ghost" data-act="show-answer">参考答案</button><button class="btn btn-primary" data-act="ai-grade" ${P.gradeLoading ? 'disabled style="opacity:.45"' : ''}>${P.gradeLoading ? '批改中…' : 'AI 批改'}</button>`;
+    else if (options.length) acts.innerHTML = `${prevBtn()}<button class="btn btn-primary" data-confirm ${hasSel(P.selected) ? '' : 'disabled'}>确认答案</button>`;
+    else acts.innerHTML = `${prevBtn()}<button class="btn btn-ghost" data-act="show-answer">参考答案</button><button class="btn btn-primary" data-act="ai-grade" ${P.gradeLoading ? 'disabled' : ''}>${P.gradeLoading ? '批改中…' : 'AI 批改'}</button>`;
   } else {
     const fb = P.feedback || {};
     // 进阶解析（考点/秒杀/步骤/陷阱/母题），来源 question_deep，按题缓存
@@ -3650,8 +3755,12 @@ function renderPractice() {
       ${deep.mother ? `<div><b>母题模板</b><p style="white-space:pre-wrap;margin-top:4px">${esc(deep.mother)}</p></div>` : ''}
     </div>` : '';
     const aiCard = `<div class="ai-card"><div class="ai-head"><span class="ai-badge">AI 讲题</span>${P.aiCached ? '<span class="tag ok">缓存</span>' : ''}<span class="ai-sub">换个方式讲这道题</span><button class="btn btn-ghost btn-sm" data-act="ai-explain" ${P.aiLoading ? 'disabled' : ''}>${P.aiLoading ? '解析中…' : P.ai ? '重新讲' : '听一遍'}</button></div>${P.aiLoading ? `<div class="ai-loading"><span class="spinner ai-spinner"></span><span>AI 正在拆解题目…</span></div>` : ''}${P.ai ? `<div class="ai-sections">${renderAiStructured(P.ai)}</div>` : ''}${P.ai ? `<div class="ai-chat"><div class="ai-chat-title">继续追问</div>${P.aiChat.map((m) => `<div class="ai-chat-bubble ${m.role}">${m.role === 'assistant' ? aiRichText(m.content) : esc(m.content)}</div>`).join('')}${P.aiLoading ? `<div class="ai-chat-loading"><span class="spinner ai-spinner"></span> AI 正在回答…</div>` : ''}<div class="ai-chat-input"><input id="ai-chat-input" class="field" value="${esc(P.answers[P.idx]?.chatDraft || '')}" placeholder="还有哪里不懂？继续问"><button class="btn btn-primary btn-sm" data-act="ai-send" ${P.aiLoading ? 'disabled' : ''}>发送</button></div></div>` : ''}</div>`;
-    body.innerHTML = `${renderQuestionBlock(q, fb)}<div class="feedback ${fb.ok == null ? 'neutral' : fb.ok ? 'ok' : 'no'}" style="margin-top:14px"><div class="fb-title">${fb.ok == null ? '无法判分 · 答案缺失或与选项不符' : fb.ok ? '✓ 答对了' : '✗ 选错了'}</div><div class="fb-compare">正确答案 <b>${(fb.correct || []).map((i) => 'ABCDEFGH'[i]).join('') || '见解析'}</b> · 你的选择 <b>${(fb.selected || []).map((i) => 'ABCDEFGH'[i]).join('') || '—'}</b>${fb.slow ? ' · <span class="tag warn">比平时慢</span>' : ''}${qCostOf(P.idx) > 0 ? ` <span class="tag cost-tag">用时 ${fmtCost(qCostOf(P.idx))}</span>` : ''}</div>${qCostOf(P.idx) > 0 ? `<div class="fb-cost">本题用时 ${fmtCost(qCostOf(P.idx))}</div><div class="cost-strip"><i class="cost-ico">⏱</i><b>本题用时 ${fmtCost(qCostOf(P.idx))}</b></div>` : ''}</div>${refStatLine(q.__ref)}${renderAnalysisBlock(q, fb, '<button class="btn btn-ghost btn-sm" data-act="similar">同考点再练</button><button class="btn btn-ghost btn-sm" data-act="correction">纠错</button>', qCostOf(P.idx))}${deepCard}${aiCard}`;
-    acts.innerHTML = `${prevBtn()}<button class="btn btn-ghost" data-act="fav-toggle">收藏</button><button class="btn btn-ghost" data-act="note-edit">笔记</button><button class="btn btn-primary" data-next>${P.idx >= P.qs.length - 1 ? '完成本轮' : '下一题'}</button>`;
+    const view = grading.choiceFeedback(fb,options.length,isMultiOf(q));
+    body.innerHTML = `${renderQuestionBlock(q, fb, view)}
+      ${renderVerdict(fb,view,qCostOf(P.idx))}
+      <div id="p-reference">${refStatLine(q.__ref,fb)}</div>
+      ${renderAnalysisBlock(q, fb, '<button class="btn btn-ghost btn-sm" data-act="similar">同考点再练</button><button class="btn btn-ghost btn-sm" data-act="correction">纠错</button>', qCostOf(P.idx))}${deepCard}${aiCard}`;
+    acts.innerHTML = reviewActions(P,q);
   }
 }
 async function confirmAnswer() {
@@ -3718,12 +3827,12 @@ async function confirmAnswer() {
     }
     // 参照统计（本地口径）：这道题所在考点上你的历史正确率、这道题你常错在哪个选项。
     // 明确不是「全站正确率」——离线题库没有别人数据，标成全站就是编数字。
-    const atIdx = P.idx;
-    api('/api/refstats?ids=' + q.id).then((st) => {
+    api('/api/refstats?ids='+encodeURIComponent(q.id)+'&paperId='+encodeURIComponent(q.paperId || '')).then((st) => {
       if (!st) return;
       const kpName = Object.keys(st.kp || {})[0] || '';
       q.__ref = { kp: kpName ? { name: kpName, ...st.kp[kpName] } : null, q: (st.q || {})[q.id] || null };
-      if (S.practice.open && S.practice.idx === atIdx) renderPractice();
+      const slot = same() && $('#p-reference');
+      if (slot) slot.innerHTML = refStatLine(q.__ref,r);
     }).catch(() => {});
     saveSession();
   } catch (e) {
@@ -3806,6 +3915,11 @@ async function openQuestionById(id,title,paperId) {
 
 /* ---------- 事件 ---------- */
 document.addEventListener('click', (e) => {
+  const materialToggle = e.target.closest('[data-material-toggle]');
+  if (materialToggle) {
+    expandMaterial(materialToggle,materialToggle.getAttribute('aria-expanded')!=='true');
+    return;
+  }
   if (examSubmitting) return;
   // 按考点练的分组标题：只展开/收起，不进练习
   const kpGroup = e.target.closest('[data-toggle-kp]');
@@ -3982,6 +4096,7 @@ document.addEventListener('click', (e) => {
   // 打开二级页面之前，先记住「从哪来」，返回才能回到正确的地方
   if (NAV_DOWN.has(a)) rememberFrom();
   if (a === 'subject') { openLibrary(act.dataset.name); return; }
+  if (a === 'review-library') { openLibrary(); return; }
   if (a === 'lib-retry') { openLibrary(S.lib.subject); return; }
   if (a === 'back-library') { goBackSmart('library'); return; }
   if (a === 'search') { openSearch(); return; }
@@ -4440,7 +4555,7 @@ function snippetText(r) {
 // 复习队列与错题展示各自保留。网络超时、换库、重复返回均不删除历史或复习计划。
 async function reviewTrain(wrongOnly=false) {
   try {
-    const chap=wrongOnly?S.review.chapter||'':'';
+    const chap=wrongOnly && S.tab==='review' ? S.review.chapter||'' : '';
     const path='/api/records/wrong?limit=500'+(chap?'&chapter='+encodeURIComponent(chap):'');
     const data=await api(path);
     const visible=(data.list||data||[]).filter(r=>r.available!==false);
@@ -4451,7 +4566,7 @@ async function reviewTrain(wrongOnly=false) {
     if(!source.length){ toast(chap?'当前模块暂无可复练的错题':'暂无可复练的错题，原作答记录已保留');return; }
     const qs=[],seen=new Set();
     for(const item of source.slice(0,45)) {
-      if(qs.length>=15) break;
+      if(qs.length>=REVIEW_BATCH) break;
       try {
         const q=await api('/api/question?id='+encodeURIComponent(item.questionId)+(item.paperId?'&paperId='+item.paperId:''));
         if (q && !q.blocked && String(q.id)===String(item.questionId) && !seen.has(q.id)) {seen.add(q.id);qs.push(q);}
@@ -4836,7 +4951,7 @@ async function startDailyTask() {
     });
     await Promise.all(workers);
   }
-  const newN = Math.min(remain - qs.length, 30);   // 首页说「还差 N 道」就给 N 道（单次上限 30，别一口气 50）
+  const newN = Math.min(remain - qs.length, DAILY_NEW_BATCH);   // 首页说「还差 N 道」就给 N 道（单次上限 30，别一口气 50）
   if (newN > 0) {
     const fresh = await buildNewQuestions(newN);
     for (const q of fresh) {

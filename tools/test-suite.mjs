@@ -25,7 +25,7 @@ function node(...args) {
   });
 }
 
-const basic=['backup','backup-browser','contract','crop-math','custom-parser','dev-service','feedback','grading',
+const basic=['backup','backup-browser','contract','crop-math','custom-parser','dev-service','feedback','grading','interface',
   'local-fixes','local-handler','native-engine','politics','project-version','records','release-delta','release-manifest','release-pipeline','user-skills'];
 const actual=['custom-practice','custom-practice-e2e','custom-bank-group','local-api','local-queries','local-ai',
   'organize','random-practice-count','chapters','catalog','question-identity','draw'];
@@ -51,7 +51,7 @@ await node('node_modules/eslint/bin/eslint.js','--config','tools/eslint.config.m
   'public/next/*.js','public/local-bootstrap.js','public/lib','public/local-handler.js','public/local-api.js',
   'public/backup.js','public/ai-local.js','public/idb-store.js','public/sqljs-engine.js','public/crop-math.js');
 // Chromium 独立运行，数据库测试并发上限 3，避免多个 WebView 测试争用浏览器资源。
-const browser=new Set(['test-backup-browser.mjs','test-contract.mjs','test-custom-practice-e2e.mjs']);
+const browser=new Set(['test-backup-browser.mjs','test-contract.mjs','test-interface.mjs','test-custom-practice-e2e.mjs']);
 await node('--test','--test-concurrency=3','--test-timeout=180000',...tests.filter(t=>!browser.has(t)));
 for(const test of tests.filter(t=>browser.has(t))) await node(test);
 if(release) {

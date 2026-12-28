@@ -15,7 +15,8 @@
  *   kind ∈ 'records' | 'favorites'
  */
 
-import { createLocalApi, classifySource, SOURCE_GROUPS, sourceGroupName } from './lib/local-queries.js';
+import {selectedIndices,checkAnswer,optionsOf} from './lib/grading.js';
+import { createLocalApi, classifySource, SOURCE_GROUPS, sourceGroupName, readQuestionRow } from './lib/local-queries.js';
 import {alreadySaved,latestBy,prepareRecords,summary,visibleWrong,readEvents} from './lib/records.js';
 import {currentCounts,unpack} from './lib/catalog.js';
 import { createIdbStore } from './idb-store.js';
@@ -503,7 +504,7 @@ export function createRecordsApi(store,tiku,onChanged) {
           available: !!q && !blocked,
           answer: q?.answer != null ? String(q.answer) : '',            // 题库正确答案（不是用户选的）
           answerIndex: Number.isFinite(q?.answerIndex) ? q.answerIndex : -1,
-          myAnswer: Array.isArray(r.selected) ? r.selected.slice().sort((a, b) => a - b).join(',') : '',
+          myAnswer: selectedIndices(r.selected,8).join(','),
           subject: r.subject || '',
           chapter: r.chapter || '',
           time: fmtDT(r.created_at),
@@ -588,7 +589,7 @@ export function createRecordsApi(store,tiku,onChanged) {
      *  - q:   { [id]: { n, wrong, top, topN } }  该题你做过几次、错几次、最常选的错误选项
      *  - kp:  { [kpName]: { n, ok } }            这些题所在考点上你的历史正确率
      */
-    async refstats({ ids }) {
+    async refstats({ ids, paperId }) {
       const list = (ids || []).map(Number).filter((x) => Number.isFinite(x));
       const q = {};
       const kp = {};
@@ -603,14 +604,23 @@ export function createRecordsApi(store,tiku,onChanged) {
         byQ.get(id).push(r);
       }
       for (const id of list) {
-        const rs = byQ.get(id) || [];
+        const rows = byQ.get(id) || [];
+        const rs = Number(paperId) ? rows.filter(r=>Number(r.paper_id)===Number(paperId)) : rows;
         if (!rs.length) continue;
         const wrongs = rs.filter((r) => r.is_correct === 0);
         const tally = new Map();
-        for (const r of wrongs) {
-          const sel = Array.isArray(r.selected) ? r.selected[0] : r.selected;
-          if (sel == null) continue;
-          tally.set(Number(sel), (tally.get(Number(sel)) || 0) + 1);
+        // 同题异卷可能调换选项。仅在试卷、答案与历史选择均可核实时统计错选。
+        const papers = new Set(rs.map(r=>Number(r.paper_id)));
+        const paper = Number(paperId) || (papers.size===1 ? Number(rs[0].paper_id) : 0);
+        const row = wrongs.length && paper ? readQuestionRow(tiku,id,paper) : null;
+        if (row) {
+          const {correct} = checkAnswer(row,[]);
+          const count = optionsOf(row).length;
+          if (correct.length) for (const r of wrongs) {
+            for (const sel of selectedIndices(r.selected,count)) {
+              if (!correct.includes(sel)) tally.set(sel,(tally.get(sel)||0)+1);
+            }
+          }
         }
         let top = null; let topN = 0;
         for (const [k, v] of tally) if (v > topN) { top = k; topN = v; }
