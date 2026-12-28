@@ -218,6 +218,22 @@ function daysLeft() {
   const now = new Date(); now.setHours(0, 0, 0, 0);
   return Math.max(0, Math.ceil((d - now) / 86400000));
 }
+// 只根据本地日期展示状态。过期或未设日期时让用户自行确认下一次考试。
+function examDateStatus() {
+  const today = new Date();
+  today.setHours(0,0,0,0);
+  const exam = new Date(S.profile.examDate+'T00:00:00');
+  if (!Number.isFinite(exam.getTime()) || exam<today) return '设置考试日期';
+  return exam.getTime()===today.getTime() ? '今天考试' : `距考试 ${daysLeft()} 天`;
+}
+
+function examDateLink() {
+  const left=daysLeft();
+  if (left>0) return `<span class="eyebrow">距离考试还有 <b>${left}</b> 天</span>`;
+  const label=examDateStatus();
+  if (label==='今天考试') return '<span class="eyebrow">今天考试，祝你顺利</span>';
+  return `<button class="exam-date" data-act="profile">${label} ›</button>`;
+}
 function fmtTime(sec) {
   return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
 }
@@ -602,7 +618,7 @@ async function loadHome() {
     .then((p) => {
       S.politicsCount = (p.items || []).length;
       const label = document.querySelector('#view [data-act="politics"] .quick-main i');
-      if (S.tab === 'home' && label) label.textContent = S.politicsCount ? S.politicsCount + ' 篇 · 周更' : '每周汇总';
+      if (S.tab === 'home' && label) label.textContent = S.politicsCount ? '共 '+S.politicsCount+' 篇' : '每周汇总';
     })
     .catch(() => { /* ignore */ });
 }
@@ -898,10 +914,10 @@ function weekSummary() {
   const rate = n ? Math.round((ok / n) * 100) : 0;
   let advice;
   if (!n) advice = '';
-  else if (days <= 2) advice = '明天可以先复习今天的错题，再练新题。';
+  else if (days <= 2) advice = ok===n ? '目前全部答对了，明天继续保持。' : '下次可以先回顾错题，再练新题。';
   else if (rate < 60) advice = '先看错题解析，再挑一个薄弱模块练习。';
-  else if (rate < 80) advice = `正确率 ${rate}%，处在提分期。薄弱模块单独拉出来做专项。`;
-  else advice = `正确率 ${rate}%，很稳。可以开始限时练整卷了。`;
+  else if (rate < 80) advice = '可以选一个薄弱模块做专项练习。';
+  else advice = '可以尝试限时练习，看看整卷用时。';
   return { n, ok, rate, days, advice };
 }
 
@@ -987,7 +1003,7 @@ function renderHome() {
 
   return `
   <div class="topline">
-    <span class="eyebrow">距离考试还有 <b style="font-size:17px;color:var(--text);font-variant-numeric:tabular-nums;margin:0 2px">${daysLeft()}</b> 天</span>
+    ${examDateLink()}
     <span class="eyebrow" style="color:var(--text-3)">${new Date().toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' })}</span>
   </div>
   ${renderUpdateBanner()}
@@ -1009,15 +1025,15 @@ function renderHome() {
   <div class="quick-row three">
     <button class="quick-card" data-act="politics">
       <span class="quick-ico" style="background:var(--primary-soft);color:var(--primary)">${iconSvg('target', 18)}</span>
-      <span class="quick-main"><b>时政</b><i>${(() => { const n = S.politicsCount || 0; return n ? `${n} 篇 · 周更` : '每周汇总'; })()}</i></span>
+      <span class="quick-main"><b>时政</b><i>${(() => { const n = S.politicsCount || 0; return n ? `共 ${n} 篇` : '每周汇总'; })()}</i></span>
     </button>
     <button class="quick-card" data-act="feishu">
       <span class="quick-ico" style="background:var(--amber-soft);color:var(--missed-text)">${iconSvg('book', 18)}</span>
-      <span class="quick-main"><b>资料库</b><i>讲义与知识点</i></span>
+      <span class="quick-main"><b>资料库</b><i>讲义·考点</i></span>
     </button>
     <button class="quick-card" data-act="exam-hub">
       <span class="quick-ico" style="background:var(--green-soft);color:var(--green)">${iconSvg('flag', 18)}</span>
-      <span class="quick-main"><b>模考</b><i>整卷 / 随机</i></span>
+      <span class="quick-main"><b>模考</b><i>整卷·随机</i></span>
     </button>
   </div>
   ${(() => {
@@ -1044,8 +1060,8 @@ function renderHome() {
     const maxC = Math.max(1, ...arr.map((x) => Number(x.c) || 0));
     const bars = `<div class="home-week-bars">${arr.map((x) => {
       const c = Number(x.c) || 0;
-      const h = c ? Math.max(6, Math.round((c / maxC) * 40)) : 3;
-      return `<div><span class="home-week-slot"><span class="home-week-bar" style="height:${h}px"></span></span><i>${esc(String(x.d).slice(5))}</i></div>`;
+      const h = c ? Math.max(4, Math.round((c / maxC) * 40)) : 0;
+      return `<div role="img" aria-label="${esc(x.d)} 完成 ${c} 题"><span class="home-week-slot"><span class="home-week-bar" style="height:${h}px"></span></span><i>${esc(String(x.d).slice(5))}</i></div>`;
     }).join('')}</div>`;
     return `<div class="home-week">
       <div class="home-week-head"><span class="home-week-title">近 7 天学习</span></div>
@@ -1237,7 +1253,7 @@ function renderLibrary() {
   // 展开过的模块（二级标题默认收起，像粉笔那样点开再看）
   const openGroups = S.lib.openGroups || (S.lib.openGroups = {});
   return `
-  <div class="topline"><span class="eyebrow">题库</span><div style="display:flex;align-items:center;gap:6px"><button class="icon-btn" data-act="search" aria-label="搜索题目">${iconSvg('search', 20)}</button><button class="profile-chip" data-act="profile">${esc(S.profile.examType)} · ${esc(S.profile.province)} ›</button></div></div>
+  <div class="topline"><span class="eyebrow">题库</span><div class="lib-tools"><button class="icon-btn" data-act="search" aria-label="搜索题目">${iconSvg('search', 20)}</button><button class="profile-chip" data-act="profile">${esc(S.profile.examType)} · ${esc(S.profile.province)} ›</button></div></div>
   <div class="lib-head">
     <h1 class="lib-title">按模块练习</h1>
     <div class="segmented seg-sm" role="group" aria-label="练习方式">
@@ -2016,7 +2032,7 @@ function renderPlan() {
     <div class="card-sub" style="margin:-6px 0 14px">按你的基础、目标分和备考时长，生成四阶段计划</div>
     <div class="filter-label">目标分</div><div class="chips">${[60, 70, 80].map((x) => `<button class="chip ${(S.profile.targetScore || 70) === x ? 'active' : ''}" data-plan-target="${x}">${x} 分</button>`).join('')}</div>
     <div class="filter-label">每天可投入</div><div class="chips">${[60, 90, 120].map((x) => `<button class="chip ${(S.profile.minutes || 90) === x ? 'active' : ''}" data-plan-min="${x}">${x} 分钟</button>`).join('')}</div>
-    <div class="card" style="margin-top:14px"><div class="subject-title">当前数据</div><div class="subject-sub">累计做题 ${S.stats?.total || 0} · 正确率 ${S.stats?.rate || 0}% · 距考试 ${daysLeft()} 天</div></div>
+    <div class="card" style="margin-top:14px"><div class="subject-title">当前数据</div><div class="subject-sub">累计做题 ${S.stats?.total || 0} · 正确率 ${S.stats?.rate || 0}% · ${examDateStatus()}</div></div>
     <button class="btn btn-primary btn-block" data-act="plan-gen">生成四阶段计划</button>`;
   }
   const due = dueIds().length;
@@ -2025,7 +2041,7 @@ function renderPlan() {
   const remain = dailyRemaining();
   const done = due === 0 && remain === 0;
   return `<div class="subpage-head"><button class="icon-btn" data-act="plan-back">‹</button><div class="subpage-title">AI 刷题班</div><span style="width:38px"></span></div>
-  <div class="card-sub" style="margin:-6px 0 10px">目标 ${p.target} 分 · 每天 ${p.minutes} 分钟 · 剩余 ${daysLeft()} 天</div>
+  <div class="card-sub" style="margin:-6px 0 10px">目标 ${p.target} 分 · 每天 ${p.minutes} 分钟 · ${examDateStatus()}</div>
   <div class="card"><div class="subject-title">AI 老师对你说</div><div class="ai-out">${esc(p.message)}</div></div>
   <div class="section-head"><h2 class="section-title">四阶段</h2></div>
   <div class="card">${p.stages.map((st, i) => `<div class="plan-stage"><div class="plan-no">${String(i + 1).padStart(2, '0')}</div><div class="subject-main"><div class="subject-title">${st.name} <span class="tag">${st.range}</span></div><div class="subject-sub">${st.desc} · ${st.focus}</div></div></div>`).join('')}</div>
@@ -2477,7 +2493,7 @@ async function refreshPolitics(){
         try{localStorage.setItem('sg_politics_cache',JSON.stringify(combined));}catch{/* 本轮仍可读 */}
         S.politicsCount=combined.items.length;
         const label=document.querySelector('#view [data-act="politics"] .quick-main i');
-        if(S.tab==='home'&&label)label.textContent=S.politicsCount+' 篇 · 周更';
+        if(S.tab==='home'&&label)label.textContent='共 '+S.politicsCount+' 篇';
         return combined;
       }catch{ /* 逐个尝试，旧内容保持可读 */ }
       finally{clearTimeout(timer);}
@@ -3342,7 +3358,7 @@ function renderMe() {
     <div class="banner-copy">
       <div class="banner-kicker">MY STUDY</div>
       <div class="banner-title small">你的备考空间</div>
-      <div class="banner-sub">${esc(S.profile.examName)} · 还剩 ${daysLeft()} 天</div>
+      <div class="banner-sub">${esc(S.profile.examName)} · ${examDateStatus()}</div>
     </div>
   </section>
   <section class="card profile-card">
@@ -3351,7 +3367,7 @@ function renderMe() {
       <div class="subject-main"><div class="subject-title">${esc(S.profile.examName)}</div><div class="subject-sub">${esc(S.profile.examType)} · ${esc(S.profile.province)} · 每日 ${S.profile.dailyGoal} 题</div></div>
       <button class="btn btn-ghost btn-sm" data-act="profile">编辑</button>
     </div>
-    <div class="me-goal"><div><b>${daysLeft()}</b><span>天后考试</span></div><div data-act="stats"><b>${st.total || 0}</b><span>累计做题 ›</span></div><div data-act="stats"><b>${st.rate || 0}%</b><span>正确率 ›</span></div><div data-act="wrong-train" class="me-goal-wrong"><b>${st.wrong || 0}</b><span>错题 ›</span></div></div>
+    <div class="me-goal"><div data-act="profile"><b>${daysLeft()>0 ? daysLeft() : examDateStatus()==='今天考试' ? '今天' : '—'}</b><span>${daysLeft()>0 ? '天后考试' : '考试日期 ›'}</span></div><div data-act="stats"><b>${st.total || 0}</b><span>累计做题 ›</span></div><div data-act="stats"><b>${st.rate || 0}%</b><span>正确率 ›</span></div><div ${st.wrong ? 'data-act="wrong-train"' : 'data-review-tab="wrong"'} class="me-goal-wrong"><b>${st.wrong || 0}</b><span>错题 ›</span></div></div>
   </section>
   <div class="section-head"><h2 class="section-title">学习数据</h2></div>
   <div class="card menu-card">

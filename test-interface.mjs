@@ -35,6 +35,21 @@ async function checkFooter(page,expected) {
 
 test('首页今天的任务与本轮抽题数不同，续答、到期复习、完成目标均有入口',async()=>{
   await screen(async({page})=>{
+    const profileBefore=await page.evaluate(()=>localStorage.getItem('sg_profile'));
+    await page.evaluate(()=>{
+      S.profile={...S.profile,examDate:'2000-01-01'};
+      go('home');
+    });
+    await page.locator('.exam-date').click();
+    assert.equal(await page.locator('#pf-date').inputValue(),'2000-01-01');
+    await page.locator('#sheet .sheet-close').click();
+    assert.equal(await page.evaluate(()=>localStorage.getItem('sg_profile')),profileBefore);
+    const today=await page.evaluate(()=>{
+      const d=new Date();
+      S.profile.examDate=[d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');
+      return examDateStatus();
+    });
+    assert.equal(today,'今天考试');
     const states=await page.evaluate(()=>{
       const day=new Date();
       const d=[day.getFullYear(),String(day.getMonth()+1).padStart(2,'0'),String(day.getDate()).padStart(2,'0')].join('-');

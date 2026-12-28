@@ -79,6 +79,11 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
 #view { padding: 18px 16px 104px; }
 
 .eyebrow { font-size: 13px; color: var(--text-3); letter-spacing: .02em; }
+.eyebrow b { font-size: 17px; color: var(--text); font-variant-numeric: tabular-nums; margin: 0 2px; }
+.exam-date { border: 0; background: transparent; color: var(--primary); min-height: 44px; font-size: 14px; padding: 0; cursor: pointer; }
+.lib-tools { display: flex; align-items: center; gap: 6px; max-width: 100%; }
+.lib-tools .icon-btn { flex: none; }
+.lib-tools .profile-chip { max-width: none; height: auto; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 h1.page-title { font-size: 24px; line-height: 1.35; margin: 5px 0 14px; font-weight: 700; letter-spacing: .2px; }
 h2.section-title { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: -.01em; }
 .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
@@ -979,8 +984,8 @@ html[data-theme="dark"] .upd-prog-meta { color: #8B9199; }
 
 
 /* 首页本周学习报告：7 天迷你柱 + 底部两个入口 */
-.home-week-bars{display:flex;align-items:flex-end;gap:5px;height:56px;margin:14px 2px 0}
-.home-week-bars>div{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%}
+.home-week-bars{display:flex;align-items:flex-end;gap:4px;margin:14px 0 0}
+.home-week-bars>div{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:flex-end;align-items:center}
 .home-week-slot{display:flex;align-items:flex-end;width:56%;height:40px;background:#F1F3F7;border-radius:4px;overflow:hidden}
 .home-week-bar{display:block;width:100%;background:var(--primary);border-radius:4px 4px 0 0}
 .home-week-bars i{display:block;font-size:11px;color:var(--text-3);margin-top:5px;font-style:normal;letter-spacing:-0.2px}
@@ -1481,10 +1486,12 @@ html[data-theme="dark"] mark.kw { background: #6B5A12; color: #FFE9A3; }
 }
 .library-modules .module-row.sub { padding-left: 40px; border-bottom: 1px solid var(--line); min-height: 50px; }
 .library-modules .module-row.sub:last-child { border: 0; }
-.library-modules .module-name { overflow-wrap: anywhere; min-width: 0; }
-.library-modules .module-count { color: var(--text-2); font-size: 13px; font-variant-numeric: tabular-nums; }
+.library-modules .module-name { overflow-wrap: anywhere; min-width: 0; text-wrap: balance; }
+.library-modules .module-count { margin-left: auto; color: var(--text-2); font-size: 13px; font-variant-numeric: tabular-nums; }
 .library-modules .module-count.has { color: var(--primary); }
 @media (max-width: 355px) {
+  .library-modules .module-start { flex-wrap: wrap; gap: 3px 6px; }
+  .library-modules .module-name { flex: 1 1 auto; }
   .library-modules .module-bar { display: none; }
   .library-modules .module-count { font-size: 12px; }
 }
