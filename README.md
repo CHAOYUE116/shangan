@@ -8,9 +8,12 @@
 
 | 下载 | 版本 | 体积 | 平台 |
 |---|---|---|---|
+| [下载正式版 APK](https://github.com/CHAOYUE116/shangan/releases/download/v1.0.2/shangan-1.0.2-release.apk) | 1.0.2（302） · 题库 0.5.60 | 约 547 MiB | Android |
 | [历史正式包](https://github.com/CHAOYUE116/shangan/releases/tag/v1.0) | 1.0.1（301） · 题库 0.5.60 | 约 511 MiB | Android |
 
-> 当前工作区含尚未发布的修复。开发版本以 `package.json` 中的 `version` 和 `shangan.versionCode` 为准。发布清单对应已经提供下载的文件。新版安装需要 API 22 以上，使用练习页面需要 Chromium 80 以上的系统 WebView。
+> **已安装正式版的用户**请打开「我的 → 检查 App 新版本」，下载后按系统提示确认更新。也可以直接下载上方的 APK 覆盖安装。请保留旧版和应用数据，切勿先卸载或清除存储。重要记录建议先通过「我的 → 数据与备份 → 导出备份」另存到应用之外。
+
+[发布说明与文件校验值](https://github.com/CHAOYUE116/shangan/releases/tag/v1.0.2) · 安装需要 Android API 22 或更高版本，练习页面需要 Chromium 80 或更高版本的系统 WebView。
 
 更新记录 [CHANGELOG.md](CHANGELOG.md) · Android 壳 [shangan-app](https://github.com/CHAOYUE116/shangan-app) · 开发约定 [AGENTS.md](AGENTS.md)
 
@@ -199,7 +202,7 @@ node tools/build-apk.mjs --variant prod --debug --verify-only
 node tools/release-source.mjs --debug --apk ../app-shangan/android/app/build/outputs/apk/prod/debug/app-prod-debug.apk
 ```
 
-发布前先用 `node tools/bump-version.mjs <版本> <代码> --dry-run` 检查两仓库六个版本文件，确认后去掉预演选项。应用版本和题库版本分开。正式包需要正式签名，可设置 `SHANGAN_RELEASE_CERT_SHA256` 固定发布证书。核验脚本会按 APK 的实际包名、版本、调试标识、签名、资产列表及逐文件摘要检查。构建来源 JSON 同时包含两个提交号、工作区是否有未提交内容、题库与资产摘要。工作区有改动时，仅凭提交号无法重现该包。
+发布前先用 `node tools/bump-version.mjs <版本> <代码> --dry-run` 检查两个仓库的七个版本文件（含导出备份中的应用版本），确认后去掉预演选项。应用版本和题库版本分开。正式包需要正式签名，可设置 `SHANGAN_RELEASE_CERT_SHA256` 固定发布证书。核验脚本会按 APK 的实际包名、版本、调试标识、签名、资产列表及逐文件摘要检查。核验正式包时还需保留同一构建变体的 Gradle 中间产物，以便独立比对 `baseline.prof` 和 `baseline.profm`。构建来源 JSON 同时包含两个提交号、工作区是否有未提交内容、题库与资产摘要。工作区有改动时，仅凭提交号无法重现该包。
 
 `tools/publish-app.mjs --version <版本> --code <代码> --dry` 只打印计划。`tools/release-app.mjs --tag <标签> --apk <文件> --dry` 只验证已有正式包。`--no-upload` 只生成本地候选。`--no-push` 仍可能上传，不能用作离线演练。实际发布会影响远端，须单独核准目标和文件。
 

@@ -1,25 +1,30 @@
 {
   "schema": 1,
-  "publishedAt": "2026-11-12T01:30:58.270Z",
+  "publishedAt": "2026-12-28T06:00:23.469Z",
   "app": {
-    "version": "1.0.1",
-    "versionCode": 301,
-    "code": 301,
-    "url": "https://github.com/CHAOYUE116/shangan/releases/download/v1.0/shangan-1.0.1-release.apk",
+    "version": "1.0.2",
+    "versionCode": 302,
+    "code": 302,
+    "sha256": "7dc51247d1ebe37dec56aec7a5a23d022d32de2e21c71fc28a594d5b9d68c391",
+    "size": 573655487,
+    "name": "shangan-1.0.2-release.apk",
+    "url": "https://github.com/CHAOYUE116/shangan/releases/download/v1.0.2/shangan-1.0.2-release.apk",
     "sources": [
       {
         "name": "gh-proxy",
-        "url": "https://gh-proxy.com/https://github.com/CHAOYUE116/shangan/releases/download/v1.0/shangan-1.0.1-release.apk"
+        "url": "https://gh-proxy.com/https://github.com/CHAOYUE116/shangan/releases/download/v1.0.2/shangan-1.0.2-release.apk"
       },
       {
         "name": "github",
-        "url": "https://github.com/CHAOYUE116/shangan/releases/download/v1.0/shangan-1.0.1-release.apk"
+        "url": "https://github.com/CHAOYUE116/shangan/releases/download/v1.0.2/shangan-1.0.2-release.apk"
+      },
+      {
+        "name": "ghproxy",
+        "url": "https://ghproxy.net/https://github.com/CHAOYUE116/shangan/releases/download/v1.0.2/shangan-1.0.2-release.apk"
       }
     ],
-    "size": 535571193,
-    "sha256": "cf4c7a1f6c9ae29e32a4a0da39ecfcd15d37b2c883887f752a0b02e9b6a06c99",
-    "name": "shangan-1.0.1-release.apk",
-    "note": "打开 App 只在清单版本确实更新时才弹窗（同版本/更旧版本不打扰）；题库 0.5.60（华图答案解析一致性补检、资料分析父题材料回填 102 道、坏题 6,283）"
+    "note": "修复每日练习、材料题判分、续答和备份恢复，优化首页、题库、错题回顾、小屏操作和夜间阅读。沿用原题库，直接覆盖安装，请勿先卸载。",
+    "versionName": "1.0.2"
   },
   "tiku": {
     "dbVersion": "0.5.60-20261117-2140",
@@ -72,6 +77,6 @@
     "rawSha256": "0f206bbc091ce1f93054f4eabebda78683111a793e0759ec72266b38b6793b6b"
   },
   "mirrors": [],
-  "note": "打开 App 只在清单版本确实更新时才弹窗（同版本/更旧版本不打扰）；题库 0.5.60（华图答案解析一致性补检、资料分析父题材料回填 102 道、坏题 6,283）",
-  "updatedAt": "2026-11-17T14:47:15.561Z"
+  "note": "修复每日练习、材料题判分、续答和备份恢复，优化首页、题库、错题回顾、小屏操作和夜间阅读。沿用原题库，直接覆盖安装，请勿先卸载。",
+  "updatedAt": "2026-12-28T06:00:23.469Z"
 }
