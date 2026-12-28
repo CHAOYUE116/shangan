@@ -69,6 +69,21 @@ export function expectedAssets(root) {
     questionBank:list.get('assets/tiku_app.db'),images:list.get('assets/images.db')};
 }
 
+// AGP 8.2 在正式包中额外生成两份 ART 文件。按变体核对编译输出，
+// 不从待验 APK 反推摘要，也不放行整个 assets/dexopt 目录。
+export function compiledProfiles(root,variant,kind) {
+  apkPath(root,variant,kind);
+  if(kind==='debug')return [];
+  const dir=path.join(android(root),'app/build/intermediates');
+  const items=[['binary_art_profile','baseline.prof'],['binary_art_profile_metadata','baseline.profm']];
+  return items.map(([folder,file])=>{
+    const source=path.join(dir,folder,variant+'Release',file);
+    const stat=fs.lstatSync(source,{throwIfNoEntry:false});
+    if(!stat?.isFile() || !stat.size)throw Error('缺少本次正式构建的 '+variant+'Release/'+file+'，请重新构建该变体');
+    return {name:'assets/dexopt/'+file,sha256:sha256(source)};
+  });
+}
+
 export function checkZip(file,rows) {
   const source=fileURLToPath(new URL('../VerifyApk.java',import.meta.url));
   const result=run(java,['-Xmx96m','-Dfile.encoding=UTF-8',source,path.resolve(file)],rows).trim();
@@ -90,9 +105,11 @@ export function verifyApk(root,file,{variant='prod',kind='release',assets}={}) {
   const cert=process.env.SHANGAN_RELEASE_CERT_SHA256?.replaceAll(':','').toLowerCase();
   if(kind==='release' && cert && signerSHA256.toLowerCase()!==cert)throw Error('APK 证书指纹与指定的发布证书不符');
   const plan=assets || expectedAssets(root);
-  const contents=checkZip(file,plan.rows);
+  const profiles=compiledProfiles(root,variant,kind);
+  const rows=plan.rows+profiles.map(p=>p.sha256+'\t'+p.name+'\n').join('');
+  const contents=checkZip(file,rows);
   const digest=sha256(file);
   const after=fs.statSync(file);
-  if(before.size!==after.size || before.mtimeMs!==after.mtimeMs || contents.verified!==plan.count)throw Error('校验期间安装包发生变化');
-  return {...pkg,variant,kind,signerSHA256,sha256:digest,size:after.size,assetsSHA256:plan.sha256,...contents};
+  if(before.size!==after.size || before.mtimeMs!==after.mtimeMs || contents.verified!==plan.count+profiles.length)throw Error('校验期间安装包发生变化');
+  return {...pkg,variant,kind,signerSHA256,sha256:digest,size:after.size,assetsSHA256:plan.sha256,profiles,...contents};
 }

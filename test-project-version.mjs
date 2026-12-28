@@ -5,7 +5,8 @@ import path from 'node:path';
 import os from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {applyVersions,versionPlan,verifyVersions,sourceVersion} from './tools/lib/project-version.mjs';
-import {apkPath,inspectPackage} from './tools/lib/apk-audit.mjs';
+import {apkPath,inspectPackage,compiledProfiles} from './tools/lib/apk-audit.mjs';
+import {createHash} from 'node:crypto';
 import {syncAssets} from './tools/lib/asset-plan.mjs';
 
 const root=fileURLToPath(new URL('.',import.meta.url));
@@ -24,7 +25,33 @@ test('调试包、实验版和错误版本不能作为正式版发布',()=>{
   assert(apkPath(root,'lab','debug').endsWith('app-lab-debug.apk'));
 });
 
-test('两个仓库六个文件统一更新，途中特定文件不可写时恢复先前文件',()=>{
+test('正式包必须核对本变体的 ART 文件，不从其他变体借用摘要',t=>{
+  const tmp=fs.realpathSync(os.tmpdir());
+  const dir=fs.mkdtempSync(path.join(tmp,'shangan-profile-'));
+  t.after(()=>{
+    if(path.dirname(dir)===tmp && fs.realpathSync(dir)===dir && path.basename(dir).startsWith('shangan-profile-'))
+      fs.rmSync(dir,{recursive:true,force:true});
+  });
+  const core=path.join(dir,'kaogong-shuati');
+  const prod=()=>compiledProfiles(core,'prod','release');
+  assert.deepEqual(compiledProfiles(core,'prod','debug'),[]);
+  assert.throws(prod,/baseline\.prof/);
+  const write=(folder,name,bytes)=>{
+    const d=path.join(dir,'app-shangan/android/app/build/intermediates',folder,'prodRelease');
+    fs.mkdirSync(d,{recursive:true});
+    fs.writeFileSync(path.join(d,name),bytes);
+    return {name:'assets/dexopt/'+name,sha256:createHash('sha256').update(bytes).digest('hex')};
+  };
+  const profile=write('binary_art_profile','baseline.prof','profile');
+  write('binary_art_profile_metadata','baseline.profm','');
+  assert.throws(prod,/baseline\.profm/);
+  const meta=write('binary_art_profile_metadata','baseline.profm','metadata');
+  assert.deepEqual(prod(),[profile,meta]);
+  assert.throws(()=>compiledProfiles(core,'lab','release'),/labRelease/);
+  assert.throws(()=>compiledProfiles(core,'../prod','release'));
+});
+
+test('两个仓库七个文件统一更新，备份版本漂移可检出，遇到写入失败会恢复',()=>{
   const tmp=fs.realpathSync(os.tmpdir());
   const dir=fs.mkdtempSync(path.join(tmp,'shangan-version-'));
   try {
@@ -41,11 +68,14 @@ test('两个仓库六个文件统一更新，途中特定文件不可写时恢�
     const gradle=path.join(shell,'android/app/build.gradle');
     set(gradle,'    versionCode 301\r\n    versionName "1.0.1"\r\n');
     set(path.join(core,'public/next/app.js'),"const APP_VERSION = '1.0.1';\n");
+    const backup=path.join(core,'public/backup.js');
+    const previous="export const APP_VERSION = '1.0.1';\r\n";
+    set(backup,previous);
     assert.deepEqual(verifyVersions(core),current);
     assert.throws(()=>versionPlan(core,{...target,versionCode:301}));
     assert.throws(()=>versionPlan(core,{...target,version:"1.'2"}));
     const plan=versionPlan(core,target);
-    assert.equal(plan.jobs.length,6);
+    assert.equal(plan.jobs.length,7);
     assert.deepEqual(verifyVersions(core),current);
     assert.throws(()=>applyVersions(plan,(a,b)=>{
       if(b===gradle)throw Error('只读');
@@ -54,6 +84,13 @@ test('两个仓库六个文件统一更新，途中特定文件不可写时恢�
     assert.deepEqual(verifyVersions(core),current);
     for(const job of plan.jobs) assert.equal(fs.readFileSync(job.file,'utf8'),job.before);
     applyVersions(plan);
+    assert.deepEqual(verifyVersions(core),target);
+    assert.equal(fs.readFileSync(backup,'utf8'),"export const APP_VERSION = '1.0.2';\r\n");
+    set(backup,previous);
+    assert.throws(()=>verifyVersions(core,{coreOnly:true}),/public\/backup\.js/);
+    const repair=versionPlan(core,target);
+    assert.deepEqual(repair.jobs.map(j=>j.relative),['public/backup.js']);
+    applyVersions(repair);
     assert.deepEqual(verifyVersions(core),target);
     assert.equal(JSON.parse(fs.readFileSync(path.join(shell,'package-lock.json'))).packages.foo.version,'1.0.1');
     assert.equal(versionPlan(core,target).jobs.length,0);

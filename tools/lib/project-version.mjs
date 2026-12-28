@@ -8,6 +8,7 @@ import {compareVersion} from './release-manifest.mjs';
 const codePattern=/^\s*versionCode[ \t]+(\d+)[ \t]*\r?$/gm;
 const namePattern=/^\s*versionName[ \t]+"([^"]+)"[ \t]*\r?$/gm;
 const appPattern=/^const APP_VERSION = '([^']+)';[ \t]*\r?$/gm;
+const backupPattern=/^export const APP_VERSION = '([^']+)';[ \t]*\r?$/gm;
 const versionSyntax=/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 function capture(text,re,label) {
   const all=[...text.matchAll(re)];
@@ -30,7 +31,8 @@ export function versionPlan(root,target,{coreOnly=false}={}) {
   const next=target ? validate(target.version,target.versionCode) : current;
   if(next.versionCode<current.versionCode || compareVersion(next.version,current.version)<0 ||
      next.version!==current.version && next.versionCode===current.versionCode)throw Error('切换到新版需要更大的 versionCode，不能倒退');
-  const files=['package.json','package-lock.json','public/next/app.js'];
+  // 导出文件也记录 App 版本。只提升界面版本会使新备份看起来来自旧包。
+  const files=['package.json','package-lock.json','public/next/app.js','public/backup.js'];
   if(!coreOnly)files.push('../app-shangan/package.json','../app-shangan/package-lock.json','../app-shangan/android/app/build.gradle');
   const jobs=files.map(relative=>{
     const file=path.resolve(root,relative);
@@ -54,8 +56,9 @@ export function versionPlan(root,target,{coreOnly=false}={}) {
         after=(JSON.stringify(value,null,indent)+(before.endsWith('\n')?'\n':'')).replaceAll('\n',before.includes('\r\n')?'\r\n':'\n');
       }
     } else if(relative.endsWith('.js')) {
-      const old=capture(before,appPattern,'APP_VERSION');
-      after=before.replace(appPattern,line=>line.replace(old,next.version));
+      const pattern=relative==='public/backup.js'?backupPattern:appPattern;
+      const old=capture(before,pattern,relative+' APP_VERSION');
+      after=before.replace(pattern,line=>line.replace(old,next.version));
     } else {
       const code=capture(before,codePattern,'versionCode');
       const name=capture(before,namePattern,'versionName');

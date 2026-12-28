@@ -18,7 +18,7 @@ export { bytesToBase64 } from './lib/backup-crypto.js';
 
 export const FORMAT = 'kaogong-backup';
 export const FORMAT_VERSION = 2;
-export const APP_VERSION = '1.0.1';
+export const APP_VERSION = '1.0.2';
 
 const TABLES = {
   records: ['records','records'], favorites: ['favorites','favorites'], notes: ['notes','notes'],
