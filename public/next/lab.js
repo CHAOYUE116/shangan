@@ -16,6 +16,7 @@
  */
 (function () {
   'use strict';
+  const escapeText = value => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   // 只有实验版才启用实验室：原生桥直接告诉我们当前 flavors（prod / lab），
   // 拿不到桥时退回 URL 参数 ?flavor=lab。正式版也打包了这个文件，但会在这里直接退出，
   // 所以正式版的菜单里不会出现「实验室」，能力引擎也不会接进每日任务。
@@ -324,7 +325,7 @@
         <div class="lab-row"><span>错题转化率</span><em>${pct(e.conversion)}</em></div>
         <div class="lab-row"><span>平均预测正确率</span><em>${pct(e.avgP)}（目标 ${pct(e.target)}）</em></div>
       </div>
-      ${nxt.length ? `<div class="lab-lead">下一批会优先给你练：${nxt.map((k) => esc(k)).join('、')}</div>` : ''}`;
+      ${nxt.length ? `<div class="lab-lead">下一批会优先给你练：${nxt.map((k) => escapeText(k)).join('、')}</div>` : ''}`;
   }
 
   if (IS_LAB) {

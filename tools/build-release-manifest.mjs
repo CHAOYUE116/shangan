@@ -1,188 +1,121 @@
 #!/usr/bin/env node
-/**
- * tools/build-release-manifest.mjs — 生成题库/APP 在线更新清单
- *
- * 用途：把 app-assets 里的题库产物 + APK 打成一份 manifest.json，
- *       App 启动时拉这份清单比对版本，决定是否下载更新。
- *
- * 产物结构：
- *   dist/release/
- *     manifest.json          版本清单（App 只读这个）
- *     tiku_app.db.gz         题库压缩包（全量）
- *     tiku_app.db.delta.json 增量补丁（可选，见 --delta-from）
- *
- * manifest 结构：
- *   {
- *     "schema": 1,
- *     "app":   { "version": "0.1.11", "versionCode": 12, "url": "...", "size": 0, "sha256": "..." },
- *     "tiku":  { "dbVersion": "0.2.0-20261108", "questions": 60644,
- *                "full":  { "url": "...", "size": 0, "sha256": "...", "gz": true },
- *                "delta": [ { "from": "0.1.1-20261108-0105", "url": "...", "size": 0, "sha256": "..." } ] },
- *     "images":{ "url": "...", "size": 0, "sha256": "..." },
- *     "mirrors": ["https://cdn.jsdelivr.net/gh/USER/REPO@main/dist/release/", "..."],
- *     "note": "更新说明",
- *     "publishedAt": "2026-11-08T15:30:00Z"
- *   }
- *
- * 用法：
- *   node tools/build-release-manifest.mjs --base https://github.com/USER/REPO/releases/download/tiku-2026.11.08
- *   node tools/build-release-manifest.mjs --base ... --apk ../dist/shangan-0.1.11-release.apk --note "新增职测 370 题"
- */
+// node tools/build-release-manifest.mjs --base https://github.com/CHAOYUE116/shangan/releases/download/tiku-版本 [--apk ...] [--out ...]
+// 仅在输出目录打包。清单验证通过后才改名，在另一步显式发布。
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import zlib from 'node:zlib';
+import { createGzip, createGunzip } from 'node:zlib';
+import { pipeline } from 'node:stream/promises';
+import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import {verifyApk} from './lib/apk-audit.mjs';
+import {checkSnapshot,sha256 as hashFile} from './lib/asset-files.mjs';
+import {commitArchives} from './lib/release-files.mjs';
+import {parseArgs} from 'node:util';
+import {dbVersion as validateVersion} from './lib/db-version.mjs';
+import { validateManifest } from './lib/release-manifest.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(__dirname, '..');
-const argv = process.argv.slice(2);
-const arg = (n, d = null) => { const i = argv.indexOf('--' + n); return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : d; };
-const flag = (n) => argv.includes('--' + n);
-
-const BASE = arg('base', '').replace(/\/$/, '');
-const APK = arg('apk', '');
-const NOTE = arg('note', '');
-// github.com / objects.githubusercontent.com 在国内多数网络不可达（模拟器实测 connect timeout），
-// Release 直链只能当兜底；主地址一律走 gh-proxy 或 jsDelivr。
-const PROXY = (u) => `https://gh-proxy.com/${u}`;
-// jsDelivr 只服务仓库内文件：delta 体积小、已提交到 release/ 目录，走它最稳
-const JSDELIVR = (f) => `https://cdn.jsdelivr.net/gh/CHAOYUE116/shangan@main/release/${f}`;
-
-// 候选下载源。App 端（0.1.53+）会并发测速后挑最快的那个，不是死用第一个。
-// 实测差异极大：同一台机器、同一个文件，直连 release-assets.githubusercontent.com
-// 能跑 8.8 MB/s，gh-proxy 在 0.15~4.8 MB/s 之间抖（公共反代，看它机房当时忙不忙）。
-// 所以 url 字段保留给老版本 App 兜底，新版本看 sources。
-const SOURCES = (file) => [
-  { url: `${BASE}/${file}`, kind: 'github' },
-  { url: PROXY(`${BASE}/${file}`), kind: 'gh-proxy' },
-];
-const OUT = path.resolve(ROOT, arg('out', '../dist/release'));
-const ASSETS = path.resolve(ROOT, 'app-assets');
-
-if (!BASE) {
-  console.error('✗ 需要 --base <Release 下载地址前缀>，例如：');
-  console.error('  --base https://github.com/你的用户名/你的仓库/releases/download/tiku-2026.11.08');
-  process.exit(1);
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const option={type:'string'};
+const {values:args}=parseArgs({options:{base:option,out:option,apk:option,note:option,assets:option}});
+const arg=(name,fallback='')=>args[name]??fallback;
+const base = arg('base').replace(/\/$/,'');
+if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/releases\/download\/[\w.-]+$/.test(base)) throw Error('需要 --base 和对应的 GitHub Release HTTPS 地址');
+const out = path.resolve(root,arg('out','../dist/release'));
+const assets = path.resolve(root,arg('assets','app-assets'));
+if(out===assets || out===path.resolve(root,'release') || out===root)throw Error('请使用独立的发布目录');
+if(!fs.lstatSync(assets).isDirectory())throw Error('资产目录不能是链接');
+const originalManifest=path.join(root,'release/manifest.json');
+const [dbVersion,rows,categories] = fs.readFileSync(path.join(assets,'db-version.txt'),'utf8').trim().split(/\s+/);
+const dbFile = path.join(assets,'tiku_app.db');
+const apk=arg('apk');
+const current=originalManifest;
+const existing=fs.existsSync(current) ? validateManifest(JSON.parse(fs.readFileSync(current,'utf8'))) : null;
+validateVersion(dbVersion,existing?.tiku.dbVersion);
+let app=existing?.app || null;
+if (apk) {
+  const {version,versionCode,size,sha256}=verifyApk(root,apk);
+  if(app && (versionCode<app.versionCode || versionCode===app.versionCode && sha256!==app.sha256))
+    throw Error('安装包版本必须递增');
+  app={version,versionCode,code:versionCode,...address(path.basename(apk)),size,sha256};
 }
-
-const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
-const mb = (n) => (n / 1024 / 1024).toFixed(1) + ' MB';
-
-fs.mkdirSync(OUT, { recursive: true });
-
-// ---------- 题库 ----------
-const dbPath = path.join(ASSETS, 'tiku_app.db');
-const verPath = path.join(ASSETS, 'db-version.txt');
-const imgPath = path.join(ASSETS, 'images.db');
-for (const p of [dbPath, verPath]) {
-  if (!fs.existsSync(p)) { console.error('✗ 缺少', p, '（先跑 node build-app-assets.mjs app-assets --skip-download）'); process.exit(1); }
-}
-
-const dbBuf = fs.readFileSync(dbPath);
-// db-version.txt 现在的格式是「版本号 题行数 分类行数」（App 端用它校验库内容是否被换过），
-// 取第一段才是版本号；只取整行会让后面所有 delta 匹配不上。
-const dbVersion = fs.readFileSync(verPath, 'utf8').trim().split(/\s+/)[0];
-const dbHash = sha256(dbBuf);
-console.log(`题库：${dbPath}`);
-console.log(`  db-version: ${dbVersion}`);
-console.log(`  原始 ${mb(dbBuf.length)}  sha256=${dbHash.slice(0, 16)}…`);
-
-// 压缩（aapt 打包时也会压，但更新走网络，gz 省一半）
-const gzName = 'tiku_app.db.gz';
-const gzPath = path.join(OUT, gzName);
-if (flag('gz') || true) {
-  fs.writeFileSync(gzPath, zlib.gzipSync(dbBuf, { level: 9 }));
-  console.log(`  压缩 ${mb(fs.statSync(gzPath).size)} → ${gzName}`);
-}
-
-// 题量统计（用于 manifest 展示）
-let questions = 0;
+checkSnapshot(dbFile);
+checkSnapshot(path.join(assets,'images.db'));
+const db = new DatabaseSync(dbFile,{readOnly:true});
+let counts;
 try {
-  const { DatabaseSync } = await import('node:sqlite');
-  const d = new DatabaseSync(dbPath, { readOnly: true });
-  questions = d.prepare('SELECT COUNT(DISTINCT questionId) c FROM questions').get().c;
-  d.close();
-} catch { /* 忽略 */ }
+  counts = db.prepare('SELECT COUNT(DISTINCT questionId) questions,COUNT(*) AS rows,(SELECT COUNT(*) FROM question_categories) categories FROM questions').get();
+  const cols=new Set(db.prepare("PRAGMA table_info('questions')").all().map(r=>r.name));
+  for(const col of ['id','questionId','paperId','q_bad','difficulty_est','optionsHtml'])if(!cols.has(col))throw Error('缺少必要题库字段 '+col);
+  for(const table of ['question_keypoints_ext','q_material_map','materials','q_materials']){
+    if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))throw Error('缺少必要数据表 '+table);
+  }
+  if (+rows !== counts.rows || +categories !== counts.categories) throw Error('db-version.txt 与题库行数不符');
+  if (db.prepare('PRAGMA quick_check(1)').get().quick_check !== 'ok') throw Error('题库自检失败');
+} finally { db.close(); }
 
-const tiku = {
-  dbVersion,
-  questions,
-  full: {
-    url: PROXY(`${BASE}/${gzName}`),
-    mirrors: [`${BASE}/${gzName}`],
-    sources: SOURCES(gzName),
-    size: fs.statSync(gzPath).size,
-    // 同理：App 对 .gz 解压后校验 → 给 raw db 的 sha256
-    sha256: dbHash,
-    gzSha256: sha256(fs.readFileSync(gzPath)),
-    gz: true,
-    rawSize: dbBuf.length,
-  },
-  delta: [],
-};
-
-// ---------- 增量补丁 ----------
-// 扫 dist/release 里已有的 delta-*.meta.json，自动登记到 manifest。
-// 生成方式：node tools/build-tiku-delta.mjs --old <旧库> --new app-assets/tiku_app.db --from <旧版本> --to <新版本>
-for (const f of fs.readdirSync(OUT)) {
-  if (!f.endsWith('.meta.json') || !f.startsWith('delta-')) continue;
-  try {
-    const m = JSON.parse(fs.readFileSync(path.join(OUT, f), 'utf8'));
-    if (!m.to || m.to !== dbVersion) continue;   // 只登记指向当前版本的增量
-    const file = f.replace(/\.meta\.json$/, '.json.gz');
-    if (!fs.existsSync(path.join(OUT, file))) continue;
-    // App 端 download() 对 .gz 会自动解压，校验的是解压后的内容 → 这里必须给 raw 的 sha256
-    const rawBuf = zlib.gunzipSync(fs.readFileSync(path.join(OUT, file)));
-    tiku.delta.push({
-      from: m.from,
-      to: m.to,
-      url: PROXY(`${BASE}/${file}`),
-      mirrors: [JSDELIVR(file), `${BASE}/${file}`],
-      sources: [{ url: JSDELIVR(file), kind: 'jsdelivr' }, ...SOURCES(file)],
-      size: m.size,
-      sha256: sha256(rawBuf),
-      gzSha256: m.sha256,
-      rawSize: m.rawSize,
-      counts: m.counts,
-    });
-    console.log(`  增量 ${m.from} → ${m.to}  ${mb(m.size)}  ${file}`);
-  } catch { /* 坏文件跳过 */ }
+if(!fs.existsSync(path.join(assets,'images.db')))throw Error('不能发布缺少图片库的题库');
+fs.mkdirSync(out,{recursive:true});
+if(!fs.lstatSync(out).isDirectory())throw Error('产物目录不能是链接');
+const entries=[],temps=[];
+const sha = () => crypto.createHash('sha256');
+function address(name) {
+  const url = base + '/' + name;
+  return {name,url,sources:[{name:'github',url},{name:'gh-proxy',url:'https://gh-proxy.com/'+url}]};
 }
-if (tiku.delta.length) console.log(`  共 ${tiku.delta.length} 个增量包可下发`);
-
-// ---------- images.db ----------
-let images = null;
-if (fs.existsSync(imgPath)) {
-  const b = fs.readFileSync(imgPath);
-  images = { url: PROXY(`${BASE}/images.db.gz`), mirrors: [`${BASE}/images.db.gz`], sources: SOURCES('images.db.gz'), size: b.length, sha256: sha256(b), gz: true };
+async function packed(name, level) {
+  const raw = path.join(assets,name);
+  const file = path.join(out,name+'.gz');
+  const tmp = file+'.'+crypto.randomUUID()+'.tmp';
+  temps.push(tmp);
+  const h = sha();
+  const input=fs.createReadStream(raw);
+  input.on('data',chunk=>h.update(chunk));
+  await pipeline(input,createGzip({level}),fs.createWriteStream(tmp,{flags:'wx'}));
+  const result=await describe(tmp,name+'.gz');
+  checkSnapshot(raw);
+  if(result.sha256!==h.digest('hex') || result.rawSize!==fs.statSync(raw).size || result.sha256!==hashFile(raw))
+    throw Error(name+' 解压回读不一致');
+  entries.push({name:name+'.gz',temp:tmp,hash:result.gzSha256});
+  return result;
 }
-
-// ---------- APK ----------
-let app = null;
-if (APK && fs.existsSync(APK)) {
-  const b = fs.readFileSync(APK);
-  const gradle = fs.readFileSync(path.join(ROOT, '..', 'app-shangan', 'android', 'app', 'build.gradle'), 'utf8');
-  const vc = Number((gradle.match(/versionCode\s+(\d+)/) || [])[1] || 0);
-  const vn = (gradle.match(/versionName\s+"([^"]+)"/) || [])[1] || '';
-  const apkName = path.basename(APK);
-  app = { version: vn, versionCode: vc, url: `${BASE}/${apkName}`, sources: SOURCES(apkName), size: b.length, sha256: sha256(b) };
-  console.log(`\nAPK：${path.basename(APK)}  v${vn}(${vc})  ${mb(b.length)}`);
+async function describe(file,name) {
+  const h=sha(), g=sha();
+  const input=fs.createReadStream(file);
+  input.on('data',chunk=>g.update(chunk));
+  let rawSize=0;
+  await pipeline(input,createGunzip(),new Writable({write(chunk,_,done){h.update(chunk);rawSize+=chunk.length;done();}}));
+  const rawSha256=h.digest('hex');
+  const size=fs.statSync(file).size;
+  console.log('✓',name,'压缩字节',size,'原始字节',rawSize);
+  return {...address(name),gz:true,size,gzSize:size,gzSha256:g.digest('hex'),rawSize,sha256:rawSha256,rawSha256};
 }
-
-const manifest = {
-  schema: 1,
-  publishedAt: new Date().toISOString(),
-  app,
-  tiku,
-  images,
-  mirrors: [],
-  note: NOTE || `题库 ${dbVersion}，${questions} 题`,
-};
-
-const mPath = path.join(OUT, 'manifest.json');
-fs.writeFileSync(mPath, JSON.stringify(manifest, null, 2));
-console.log(`\n✓ manifest → ${mPath}`);
-console.log(JSON.stringify(manifest, null, 2).slice(0, 700));
-console.log('\n下一步：把 manifest.json + tiku_app.db.gz 传到 GitHub Release，');
-console.log('        再把 manifest.json 提交到仓库（App 用 raw/jsDelivr 地址读它）。');
+try{
+  const full = await packed('tiku_app.db',9);
+  const delta = [];
+  for(const f of fs.readdirSync(out).filter(f=>/^delta-.*\.meta\.json$/.test(f)).sort()) {
+    const m=JSON.parse(fs.readFileSync(path.join(out,f),'utf8'));
+    if (m.to!==dbVersion) continue;
+    if (m.targetSha256!==full.sha256) throw Error(f+' 与目标题库不符，请移出旧增量或重新生成');
+    const name=f.replace(/\.meta\.json$/,'.json.gz');
+    const info=await describe(path.join(out,name),name);
+    if(info.size!==m.size || info.rawSize!==m.rawSize || info.gzSha256!==m.sha256 || info.sha256!==m.rawSha256) throw Error(name+' 与增量元数据不符');
+    delta.push({from:m.from,to:m.to,...info,counts:m.counts});
+  }
+  const tiku = {dbVersion,...counts,full,delta};
+  const images=await packed('images.db',9);
+  if(existing?.tiku?.dbVersion===dbVersion && (existing.tiku.full.sha256!==full.sha256 || existing.images?.sha256!==images.sha256))
+    throw Error('题库内容已改变，必须先升级 dbVersion');
+  const note=arg('note','题库 '+dbVersion+'，'+tiku.questions+' 题');
+  const manifest=validateManifest({schema:1,publishedAt:new Date().toISOString(),app,tiku,images,mirrors:[],note});
+  const file=path.join(out,'manifest.json');
+  const temp=file+'.'+crypto.randomUUID()+'.tmp';
+  temps.push(temp);
+  fs.writeFileSync(temp,JSON.stringify(manifest,null,2)+'\n',{flag:'wx'});
+  entries.push({name:'manifest.json',temp,hash:hashFile(temp)});
+  commitArchives(out,entries);
+  console.log('✓ 已生成并验证',file);
+}finally{
+  for(const tmp of temps)if(fs.existsSync(tmp))fs.unlinkSync(tmp);
+}

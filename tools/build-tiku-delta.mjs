@@ -19,6 +19,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
+import {compareVersion} from './lib/release-manifest.mjs';
+import {checkSnapshot} from './lib/asset-files.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (k, d = '') => {
@@ -31,98 +33,69 @@ const NEW = arg('new');
 const FROM = arg('from', 'unknown');
 const TO = arg('to', 'unknown');
 const OUT = arg('out', 'dist/release');
-// 分类索引表（question_categories）来自 practice.db，打包时被合并进 tiku_app.db。
-// 它不在 tiku.db 里，所以早期增量包从来没带过它 —— 新题在设备上「能搜到但进不了模块树」，
-// 题库页题数也不涨。这里从新版 app-assets/tiku_app.db 读全量，随包一起下发。
-const ASSETS = arg('assets', 'D:/Projects/上岸APP/kaogong-shuati/app-assets/tiku_app.db');
-
+// 必须以同一版打包库的分类索引为准，避免误读另一台机器的工程目录。
+const ASSETS = arg('assets', NEW);
 if (!OLD || !NEW) {
   console.error('用法: --old <旧版 db> --new <新版 db> [--from V] [--to V] [--out DIR]');
   process.exit(1);
 }
 
+const versionPattern=/^\d+(?:\.\d+){1,3}(?:-\d{8}-\d{4})?$/;
+if(!versionPattern.test(FROM) || !versionPattern.test(TO) || compareVersion(TO,FROM)<=0)
+  throw Error('需要真实且递增的增量起止版本');
+for(const file of [OLD,NEW,ASSETS])checkSnapshot(file);
 const open = (p) => new DatabaseSync(p, { readOnly: true });
 const oldDb = open(OLD);
 const newDb = open(NEW);
 
-const cols = (db, table) =>
-  db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
-
-/**
- * 判断一行「变没变」看这些字段。
- * 特意不含 contentHtml / analysisHtml：它们只是「带图时才存」的富文本副本，
- * 空与非空不代表内容变化（旧版全存过、后来为了省体积清空了），
- * 带上它们会让 9 万行全部被判成改动，增量就退化成全量了。
- */
-const Q_HASH_FIELDS = ['content', 'options', 'answer', 'answerIndex', 'analysis', 'chapter', 'difficulty', 'type'];
-const P_HASH_FIELDS = ['name', 'subjectName', 'year', 'region', 'category', 'questionCount'];
-
-const hashOf = (row, fields) =>
-  crypto.createHash('md5').update(fields.map((f) => (row[f] == null ? '\u0000' : String(row[f]))).join('\u0001')).digest('hex');
-
-function diffTable(name, keyCol, hashFields) {
-  const newCols = cols(newDb, name);
-  const oldCols = cols(oldDb, name);
-  // 旧库可能没有后来新增的列（例如 analysisHtml），只比两边都有的
-  const qCols = newCols.filter((c) => oldCols.includes(c) || c === keyCol);
-  if (!qCols.includes(keyCol)) qCols.push(keyCol);
-  const sel = `SELECT ${qCols.map((c) => `"${c}"`).join(', ')} FROM ${name}`;
-  // 只拿两版都有的字段算 hash，否则「新增列」会让所有行都被误判成改动
-  const cmpFields = hashFields.filter((f) => qCols.includes(f));
-  const oldRows = new Map();
-  for (const r of oldDb.prepare(sel).all()) oldRows.set(r[keyCol], r);
-
-  const added = [];
-  const changed = [];
-  const seen = new Set();
-  for (const r of newDb.prepare(sel).all()) {
-    seen.add(r[keyCol]);
-    const o = oldRows.get(r[keyCol]);
-    if (!o) { added.push(r); continue; }
-    if (hashOf(o, cmpFields) !== hashOf(r, cmpFields)) changed.push(r);
+// 老客户端只会更新题、卷和分类。其他表、表结构或部分卷副本删除无法准确表示时，
+// 停止生成本次增量，让发布工具使用完整题库，避免混合两个版本。
+const unsupported = message => { throw Error(message + '，请使用完整题库'); };
+const schemas = db => db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all();
+const tables=schemas(newDb);
+if (JSON.stringify(schemas(oldDb)) !== JSON.stringify(tables)) unsupported('新旧库结构不同');
+const rowKey = row => crypto.createHash('sha256').update(JSON.stringify(row)).digest('hex');
+function tableKey(db,name) {
+  const hash=crypto.createHash('sha256');
+  if(!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) unsupported('表名未识别');
+  for (const row of db.prepare('SELECT * FROM "' + name + '"').iterate()) hash.update(rowKey(row));
+  return hash.digest('hex');
+}
+for(const {name} of tables) {
+  if (['questions','papers','question_categories'].includes(name)) continue;
+  if(tableKey(oldDb,name)!==tableKey(newDb,name)) unsupported(name+' 表内容已变化');
+}
+function diffTable(name) {
+  const before = new Map(), added=[],changed=[], seen=new Set();
+  const order = 'SELECT * FROM ' + name + ' ORDER BY id';
+  for (const row of oldDb.prepare(order).iterate()) before.set(row.id,{key:rowKey(row), questionId:row.questionId});
+  for (const row of newDb.prepare(order).iterate()) {
+    const old=before.get(row.id);
+    if (!old) added.push(row);
+    else if (rowKey(row)!==old.key) changed.push(row);
+    before.delete(row.id);
+    if(name==='questions') seen.add(row.questionId);
   }
-  const deleted = [];
-  for (const k of oldRows.keys()) if (!seen.has(k)) deleted.push(k);
-  return { added, changed, deleted, cols: qCols };
+  if (name==='questions') {
+    const deleted=new Set();
+    for(const old of before.values()){
+      if(seen.has(old.questionId)) unsupported('同一题号仅删除部分试卷副本');
+      deleted.add(old.questionId);
+    }
+    return {added,changed,deleted:[...deleted]};
+  }
+  return {added,changed,deleted:[...before.keys()]};
 }
-
-console.time('diff');
-/**
- * questions 必须按主键 id 做行键，不能按 questionId。
- * 同一道真题被多份卷收录时 questionId 重复（全库 105,293 行只对应 65,198 个 questionId），
- * 按 questionId 建 Map 会让重复行只剩最后一条，增量包里就漏掉其余副本 ——
- * 设备上 questions 行数永远补不齐（实测差 628 行）。
- */
-const q = diffTable('questions', 'id', Q_HASH_FIELDS);
-let p = { added: [], changed: [], deleted: [], cols: [] };
-try { p = diffTable('papers', 'id', P_HASH_FIELDS); } catch { /* 表结构不同就跳过 */ }
-console.timeEnd('diff');
-
-// 删除仍按 questionId：一道题的所有卷副本要一起删，不能只删某一行
-let qDeleted = [];
-try {
-  const oldIds = new Set(oldDb.prepare('SELECT DISTINCT questionId v FROM questions').all().map((r) => r.v));
-  for (const r of newDb.prepare('SELECT DISTINCT questionId v FROM questions').all()) oldIds.delete(r.v);
-  qDeleted = [...oldIds];
-} catch { /* ignore */ }
-
-/**
- * 分类索引全量。这张表不在 tiku.db 里，没法做行级 diff，只能整表下发。
- * 客户端先 DELETE 再批量 INSERT，所以是幂等的。
- * 63,796 行 / 原始约 5 MB / gz 约 1 MB —— 这点体积换「新题能进模块树」，值。
- */
-let qc = [];
-let qcCols = [];
-try {
-  const adb = new DatabaseSync(ASSETS, { readOnly: true });
-  qcCols = cols(adb, 'question_categories');
-  qc = adb.prepare(`SELECT ${qcCols.map((c) => `"${c}"`).join(', ')} FROM question_categories`).all();
-  adb.close();
-  console.log(`  question_categories 全量 ${qc.length} 行（${qcCols.join(' / ')}）`);
-} catch (e) {
-  console.warn(`  ! 读不到 ${ASSETS} 的 question_categories：${e.message}`);
-  console.warn('    增量包里不会带分类索引，新题将无法出现在模块树里。');
-}
+const q=diffTable('questions'), p=diffTable('papers');
+const targetHash=crypto.createHash('sha256');
+for await (const chunk of fs.createReadStream(NEW)) targetHash.update(chunk);
+const targetSha256=targetHash.digest('hex');
+const qDeleted=q.deleted;
+const categories=path.resolve(ASSETS)===path.resolve(NEW)?newDb:open(ASSETS);
+const qc=categories.prepare('SELECT * FROM question_categories').all();
+if (!qc.length) unsupported('新版缺少分类索引');
+if (categories!==newDb) categories.close();
+oldDb.close();newDb.close();
 
 // v2 格式：NDJSON（一行一条），App 侧逐行 apply，内存占用与包大小无关。
 // v1 的整块 JSON 在 85MB 这种体量上会让中低端机直接 OOM。
@@ -147,11 +120,12 @@ const safe = (s) => String(s).replace(/[^\w.\-]/g, '_');
 const file = path.join(OUT, `delta-${safe(FROM)}-${safe(TO)}.json.gz`);
 
 let rawSize = 0;
+const rawHash = crypto.createHash('sha256');
 await new Promise((resolve, reject) => {
   const out = fs.createWriteStream(file);
   const gz = zlib.createGzip({ level: 9 });
   let buf = '';
-  const flush = () => { if (buf) { rawSize += Buffer.byteLength(buf); gz.write(buf); buf = ''; } };
+  const flush = () => { if (buf) { rawSize += Buffer.byteLength(buf); rawHash.update(buf); gz.write(buf); buf = ''; } };
   const line = (obj) => {
     buf += JSON.stringify(obj) + '\n';
     if (buf.length > 1 << 20) flush();
@@ -170,6 +144,7 @@ await new Promise((resolve, reject) => {
   gz.end();
 });
 
+const rawSha256 = rawHash.digest('hex');
 const gz = fs.readFileSync(file);
 const sha256 = crypto.createHash('sha256').update(gz).digest('hex');
 
@@ -185,13 +160,14 @@ console.log(JSON.stringify({
   from: FROM,
   to: TO,
   url: `https://github.com/CHAOYUE116/shangan/releases/download/tiku-${TO}/${path.basename(file)}`,
-  size: gz.length,
-  sha256,
+  size: gz.length, gz: true,
+  sha256: rawSha256,
+  gzSha256: sha256,
   rawSize,
 }, null, 2));
 
 fs.writeFileSync(file.replace(/\.json\.gz$/, '.meta.json'), JSON.stringify({
-  from: FROM, to: TO, url: path.basename(file), size: gz.length, sha256, rawSize,
+  from: FROM, to: TO, targetSha256, url: path.basename(file), size: gz.length, sha256, rawSha256, rawSize,
   counts: {
     papersAdded: p.added.length, papersChanged: p.changed.length,
     questionsAdded: q.added.length, questionsChanged: q.changed.length,

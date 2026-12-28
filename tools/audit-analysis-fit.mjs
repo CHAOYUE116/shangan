@@ -24,7 +24,7 @@ const MIN = Number(arg('min', 0.18));
 const LIMIT = Number(arg('limit', 30));
 const subOf = { syzc: '事业编·职测', sydw: '事业编·公基', zhyynl: '事业编·综应', shenlun: '公务员·申论', xingce: '公务员·行测' };
 
-const db = new DatabaseSync(path.resolve(ROOT, 'tiku.db'));
+const db = new DatabaseSync(path.resolve(ROOT, 'tiku.db'),{readOnly:true});
 const where = COURSE ? `p.subjectName = '${subOf[COURSE]}'` : `1=1`;
 const rows = db.prepare(`
   SELECT q.questionId, q.content, q.answerIndex, q.analysis, p.subjectName AS sub

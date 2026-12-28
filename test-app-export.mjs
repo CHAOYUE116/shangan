@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict';
+import {withApp} from './tools/tests/with-app.mjs';
+await withApp(async ({page})=>{
+  const auto=await page.evaluate(async()=>{
+    const B=await import('/backup.js');
+    const t=window.__LOCAL_STORE__;
+    const fs=window.Capacitor.Plugins.Filesystem;
+    const put=fs.writeFile,read=fs.readFile;
+    let writes=0;
+    fs.writeFile=async args=>{writes++;await put(args)};
+    localStorage.setItem('ai_agents_v1',JSON.stringify({demo:{id:'demo',api_key:'dummy-test-value'}}));
+    localStorage.removeItem('backup_auto_last');
+    localStorage.removeItem('backup_auto_sig');
+    B.setAutoBackupEnabled(true);
+    await t.put('favorites',{question_id:677});
+    const result=await Promise.all([B.maybeAutoBackup(t),B.maybeAutoBackup(t)]);
+    const a=result[0];
+    const first=await B.readAutoBackup(a.name.split('/').at(-1));
+    const one=writes===1&&first.counts.favorites===1&&!JSON.stringify(first).includes('dummy-test-value');
+    await t.put('favorites',{question_id:683});
+    const recent=!await B.maybeAutoBackup(t);
+    const age=()=>localStorage.setItem('backup_auto_last',String(Date.now()-8*86400000));
+    age();
+    const due=!!await B.maybeAutoBackup(t);
+    age();
+    const same=!await B.maybeAutoBackup(t);
+    await t.clear('favorites');
+    await t.put('essays',{id:'e',answer:'批改一',question_id:1});
+    const essay=await B.maybeAutoBackup(t);
+    const essayOnly=(await B.readAutoBackup(essay.name.split('/').at(-1))).counts.essays===1;
+    age();
+    await t.put('essays',{id:'e',answer:'批改二',question_id:1});
+    const last=B.lastAutoBackupTime();
+    const sig=localStorage.getItem('backup_auto_sig');
+    fs.readFile=async()=>({data:'incomplete'});
+    let readFailed=false;
+    try{await B.maybeAutoBackup(t)}catch{readFailed=true}finally{fs.readFile=read}
+    const retry=readFailed&&B.lastAutoBackupTime()===last&&localStorage.getItem('backup_auto_sig')===sig;
+    const prior=writes;
+    document.dispatchEvent(new Event('visibilitychange'));
+    for(let i=0;i<80&&B.lastAutoBackupTime()===last;i++)await new Promise(r=>setTimeout(r,25));
+    const foreground=writes===prior+1&&B.lastAutoBackupTime()>last;
+    B.setAutoBackupEnabled(false);age();
+    const disabled=!await B.maybeAutoBackup(t);
+    localStorage.setItem('sg_exam_history_v1',JSON.stringify([{ts:1,items:[{id:677}]}]));
+    localStorage.setItem('sg_diag_v1','{"at":123}');
+    localStorage.setItem('sg_plan_v1','{"goal":10}');
+    const masked=await B.selectedPayload(t,{includeKeys:false});
+    const partial=await B.selectedPayload(t,{includeRecords:false,includeCustom:false});
+    const omitted=!('records' in partial.data)&&!('prefs' in partial.data)&&!('customQuestions' in partial.data);
+    const safe=masked.options.includeKeys===false&&!JSON.stringify(masked).includes('dummy-test-value');
+    const data=await B.buildPayloadFromData({prefs:{sg_exam_history_v1:JSON.stringify([{ts:2}])}});
+    await B.applyImport(t,data,'merge');await B.applyImport(t,data,'merge');
+    const hist=JSON.parse(localStorage.getItem('sg_exam_history_v1')).length===2;
+    await B.applyImport(t,partial,'replace');
+    const retained=(await t.getAll('essays')).length===1&&JSON.parse(localStorage.getItem('sg_exam_history_v1')).length===2;
+    S.meView='backup';go('me');
+    return {one,recent,due,same,essayOnly,retry,foreground,disabled,omitted,safe,hist,retained};
+  });
+  for (const [k,v] of Object.entries(auto)) assert.equal(v,true,k);
+  console.log('✓ 自动备份七日周期、并发、回读失败、前台、收藏与批改、分区导出、历史合并',Object.keys(auto).length);
+  await page.locator('#bk-export').click();
+  await page.locator('#bk-opt-keys').check();
+  await page.locator('#bk-export-go').click();
+  const password='only-demo-0000';
+  await page.getByPlaceholder('备份密码').fill(password);
+  await page.getByPlaceholder('再输入一次').fill(password);
+  await page.getByRole('button',{name:'加密导出'}).click();
+  await page.waitForFunction(()=>Object.keys(window.__files).some(k=>k.endsWith('.encrypted.json')));
+  const transferred=await page.evaluate(async(password)=>{
+    const path=Object.keys(window.__files).find(k=>k.endsWith('.encrypted.json'));
+    const bytes=Uint8Array.from(atob(window.__files[path]),v=>v.charCodeAt(0));
+    const file=new File([bytes],path);
+    const B=await import('/backup.js');
+    const payload=await B.readBackupFile(file,password);
+    let refused=false;
+    try{await B.readBackupFile(file,'wrong-password')}catch{refused=true}
+    const object=JSON.parse(new TextDecoder().decode(bytes));
+    object.data=(object.data[0]==='A'?'B':'A')+object.data.slice(1);
+    let tamper=false;
+    try{await B.readBackupFile(new File([JSON.stringify(object)],path),password)}catch{tamper=true}
+    const config=payload.data.agents.some(a=>a.api_key==='dummy-test-value');
+    const prefs=['sg_exam_history_v1','sg_diag_v1','sg_plan_v1','sg_settings_v1','sg_profile'].every(key=>key in payload.data.prefs);
+    const metadata=payload.appVersion===APP_VERSION&&payload.formatVersion===2&&payload.storeVersion>=5&&payload.dbVersion===NativeDB.getDbVersion();
+    localStorage.removeItem('ai_agents_v1');
+    await B.applyImport(window.__LOCAL_STORE__,payload,'replace',{allowKeys:true});
+    return {refused,tamper,config,prefs,metadata,essay:payload.data.essays[0]?.answer==='批改二',
+      protected:!new TextDecoder().decode(bytes).includes('dummy-test-value')&&!('prefs' in object),
+      imported:JSON.parse(localStorage.getItem('ai_agents_v1')).demo.api_key==='dummy-test-value'};
+  },password);
+  for(const [k,v] of Object.entries(transferred))assert.equal(v,true,k);
+  console.log('✓ 经导出页面操作、密码往返、错误密码与篡改拒绝、导入恢复',Object.keys(transferred).length);
+});

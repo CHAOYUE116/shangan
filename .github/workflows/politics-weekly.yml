@@ -28,7 +28,7 @@ jobs:
         with:
           node-version: '22'
 
-      - name: 抓取 + 校验 + 同步三份
+      - name: 抓取、校验并合并发布文件
         run: node tools/politics-daily.mjs --limit 12 --no-push
 
       - name: 查看差异
@@ -38,13 +38,12 @@ jobs:
 
       - name: 提交并推送
         run: |
-          if [ -z "$(git status --porcelain)" ]; then
+          git add -- release/politics.json
+          if git diff --cached --quiet -- release/politics.json; then
             echo "没有变化，跳过提交"
             exit 0
           fi
           git config user.name "politics-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add release/politics.json
-          git add public/app-assets/politics.json 2>/dev/null || true
-          git commit -m "chore(时政): 每周自动更新 $(date -u +%Y-%m-%d)"
+          git commit --only -m "chore(时政): 每周更新 $(date -u +%Y-%m-%d)" -- release/politics.json
           git push

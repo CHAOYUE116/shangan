@@ -30,19 +30,48 @@
       "sha256": "ea3d896a4ed167b4e280cfe18fd4745bd9cbc3840d94fba3e0235d7f73bc6e45",
       "gzSha256": "b053aca6a83d2fd1ec10b5ed99cbf867f8a7b5aebabacf3ed6e966dd9b26bcb5",
       "gz": true,
-      "name": "tiku_app.db.gz"
+      "name": "tiku_app.db.gz",
+      "url": "https://github.com/CHAOYUE116/shangan/releases/download/tiku-0.5.60-20261117-2140/tiku_app.db.gz",
+      "sources": [
+        {
+          "name": "github",
+          "url": "https://github.com/CHAOYUE116/shangan/releases/download/tiku-0.5.60-20261117-2140/tiku_app.db.gz"
+        },
+        {
+          "name": "gh-proxy",
+          "url": "https://gh-proxy.com/https://github.com/CHAOYUE116/shangan/releases/download/tiku-0.5.60-20261117-2140/tiku_app.db.gz"
+        }
+      ],
+      "gzSize": 202316176,
+      "rawSha256": "ea3d896a4ed167b4e280cfe18fd4745bd9cbc3840d94fba3e0235d7f73bc6e45"
     },
     "delta": [],
-    "note": "华图答案与解析一致性补检（R4 命中 58→104）、资料分析父题材料回填 102 道、坏题 6,283（3.14%）、职测可用 81,573"
+    "note": "华图答案与解析一致性补检（R4 命中 58→104）、资料分析父题材料回填 102 道、坏题 6,283（3.14%）、职测可用 81,573",
+    "rows": 251081,
+    "categories": 185559
   },
   "images": {
-    "size": 418836480,
+    "size": 328324731,
     "gzSize": 328324731,
-    "sha256": "22830756fadba6e0825c69dcf70fef37c542ab2e2e555f0c709901d48b6f2cfa",
+    "sha256": "0f206bbc091ce1f93054f4eabebda78683111a793e0759ec72266b38b6793b6b",
     "gz": true,
-    "name": "images.db.gz"
+    "name": "images.db.gz",
+    "url": "https://github.com/CHAOYUE116/shangan/releases/download/tiku-0.5.60-20261117-2140/images.db.gz",
+    "sources": [
+      {
+        "name": "github",
+        "url": "https://github.com/CHAOYUE116/shangan/releases/download/tiku-0.5.60-20261117-2140/images.db.gz"
+      },
+      {
+        "name": "gh-proxy",
+        "url": "https://gh-proxy.com/https://github.com/CHAOYUE116/shangan/releases/download/tiku-0.5.60-20261117-2140/images.db.gz"
+      }
+    ],
+    "gzSha256": "22830756fadba6e0825c69dcf70fef37c542ab2e2e555f0c709901d48b6f2cfa",
+    "rawSize": 418836480,
+    "rawSha256": "0f206bbc091ce1f93054f4eabebda78683111a793e0759ec72266b38b6793b6b"
   },
   "mirrors": [],
-  "note": "切后台不再把下载冻住（回前台自动续传）+ 题库 0.5.58 上线（185,559 题、坏题 2.4%、未分类 25,076→9,265）",
+  "note": "打开 App 只在清单版本确实更新时才弹窗（同版本/更旧版本不打扰）；题库 0.5.60（华图答案解析一致性补检、资料分析父题材料回填 102 道、坏题 6,283）",
   "updatedAt": "2026-11-17T14:47:15.561Z"
 }

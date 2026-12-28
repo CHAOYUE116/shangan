@@ -1,0 +1,82 @@
+{
+  "version": "0.5.60-20261117-2140",
+  "server": {
+    "公务员·申论": {
+      "unique": 4286,
+      "unblocked": 4286,
+      "questions": 4286,
+      "papers": 1152,
+      "collections": 0
+    },
+    "公务员·行测": {
+      "unique": 45136,
+      "unblocked": 44424,
+      "questions": 43642,
+      "papers": 724,
+      "collections": 0
+    },
+    "事业编·公基": {
+      "unique": 23053,
+      "unblocked": 22569,
+      "questions": 22361,
+      "papers": 492,
+      "collections": 0
+    },
+    "事业编·职测": {
+      "unique": 16521,
+      "unblocked": 16012,
+      "questions": 15852,
+      "papers": 369,
+      "collections": 0
+    },
+    "事业编·综应": {
+      "unique": 2670,
+      "unblocked": 2647,
+      "questions": 2605,
+      "papers": 859,
+      "collections": 0
+    }
+  },
+  "offline": {
+    "公务员·申论": {
+      "unique": 4482,
+      "unblocked": 4482,
+      "questions": 4482,
+      "papers": 1152,
+      "collections": 3
+    },
+    "公务员·行测": {
+      "unique": 44234,
+      "unblocked": 43376,
+      "questions": 42583,
+      "papers": 734,
+      "collections": 1
+    },
+    "事业编·公基": {
+      "unique": 39743,
+      "unblocked": 38897,
+      "questions": 38671,
+      "papers": 539,
+      "collections": 1
+    },
+    "事业编·职测": {
+      "unique": 108815,
+      "unblocked": 104260,
+      "questions": 103810,
+      "papers": 1249,
+      "collections": 2
+    },
+    "事业编·综应": {
+      "unique": 2869,
+      "unblocked": 2844,
+      "questions": 2802,
+      "papers": 859,
+      "collections": 11
+    }
+  },
+  "sha256": {
+    "tiku.db": "2D6F651A4EFE32EA7A5CEF5CC5DC3686763AF46A0729B8CF1A2FB648EE905093",
+    "tiku-index.db": "C88C693B460F049F794964F44109354E27B4FFC08C0114786C7F8EEFC8CE82EC",
+    "app-assets/tiku_app.db": "EA3D896A4ED167B4E280CFE18FD4745BD9CBC3840D94FBA3E0235D7F73BC6E45"
+  }
+}

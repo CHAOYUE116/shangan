@@ -3,45 +3,80 @@
  *
  * 输入（只读）：
  *   tiku.db      — 题库（papers / questions）
- *   practice.db  — 只读辅助表：question_categories / q_materials / q_material_map（章节树、题组）
+ *   tiku-index.db — 只读辅助表：question_categories / q_materials / q_material_map（章节树、题组）
  *   materials.db — 申论材料分块 materials
- * 输出 app-assets/：
+ * 仅用于旧题源核对。输出到新建候选目录，禁止覆盖已有的离线成品。
  *   tiku_app.db       — 精简列 + 辅助表合并后的只读 SQLite（供 local-api.js 查询）
- *   tiku_app.db.gz    — gzip 压缩包（打进 APK，首启解压）
+ *   tiku_app.db.gz    — 候选压缩包
  *   images.db         — 公式图（img_key → blob），键为 formulas?latex= 参数
  *   images.db.gz
  *   report.json       — 体积 / 行数 / 验证结果
  *
  * 用法：
- *   node build-app-assets.mjs [输出目录] [--skip-download] [--max-downloads N]
+ *   node build-app-assets.mjs [空目录] [--apply] [--skip-download] [--max-downloads N] [--cache images.db]
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import https from 'node:https';
-import http from 'node:http';
+import {pipeline} from 'node:stream/promises';
+import {parseArgs} from 'node:util';
+import {fileURLToPath} from 'node:url';
+import {sha256,checkSnapshot,atomicCopy} from './tools/lib/asset-files.mjs';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
-const ROOT = process.cwd();
-const OUT_DIR = path.resolve(ROOT, process.argv[2] || 'app-assets');
-const SKIP_DOWNLOAD = process.argv.includes('--skip-download');
-const MAX_DOWNLOADS = Number(process.argv.find((a) => a.startsWith('--max-downloads='))?.split('=')[1] || Infinity);
-
-const DB_FILES = {
-  tiku: path.join(ROOT, 'tiku.db'),
-  practice: path.join(ROOT, 'practice.db'),
-  materials: path.join(ROOT, 'materials.db'),
+const ROOT=fileURLToPath(new URL('.',import.meta.url));
+const {values:opt,positionals}=parseArgs({allowPositionals:true,options:{
+  'skip-download':{type:'boolean'},apply:{type:'boolean'},cache:{type:'string'},'max-downloads':{type:'string'},
+}});
+if(positionals.length>1)throw Error('只允许一个候选目录');
+const SKIP_DOWNLOAD=opt['skip-download'];
+const MAX_DOWNLOADS=Number(opt['max-downloads'] ?? Infinity);
+if(opt['max-downloads']!==undefined && (!Number.isSafeInteger(MAX_DOWNLOADS) || MAX_DOWNLOADS<0))throw Error('下载上限无效');
+const DB_FILES={
+  tiku:path.join(ROOT,'tiku.db'),
+  practice:path.join(ROOT,fs.existsSync(path.join(ROOT,'tiku-index.db'))?'tiku-index.db':'practice.db'),
+  materials:path.join(ROOT,'materials.db'),
 };
-for (const [k, f] of Object.entries(DB_FILES)) {
-  if (!fs.existsSync(f)) { console.error(`✗ 缺少 ${k} 库: ${f}`); process.exit(1); }
+const parent=path.join(ROOT,'out');
+const OUT_DIR=positionals[0]?path.resolve(positionals[0]):path.join(parent,'legacy-assets-'+Date.now());
+const live=path.join(ROOT,'app-assets');
+function protect(){
+  if(path.resolve(live)===OUT_DIR || path.relative(live,OUT_DIR).split(path.sep)[0]!=='..' && !path.isAbsolute(path.relative(live,OUT_DIR)))
+    throw Error('不能覆盖 app-assets，请选独立的空目录');
+  for(let p=OUT_DIR;;p=path.dirname(p)){
+    if(fs.existsSync(p) && fs.lstatSync(p).isSymbolicLink())throw Error('候选目录不能经过链接');
+    if(p===path.dirname(p))break;
+  }
+  if(fs.existsSync(OUT_DIR) && fs.readdirSync(OUT_DIR).length)throw Error('候选目录非空，不能覆盖现有文件。可用 --cache 复用图片库');
 }
-
-fs.mkdirSync(OUT_DIR, { recursive: true });
+protect();
+for(const file of Object.values(DB_FILES)){
+  if(!fs.existsSync(file))throw Error('缺少输入库 '+path.basename(file));
+  checkSnapshot(file);
+}
+const cache=opt.cache?path.resolve(opt.cache):path.join(live,'images.db');
+if(opt.cache && !fs.existsSync(cache))throw Error('指定的图片缓存不存在');
+if(fs.existsSync(cache))checkSnapshot(cache);
+console.log('旧库仅用于比对，缺少扩展题目和屏蔽字段，禁止直接作为更新包。候选目录',OUT_DIR);
+if(!opt.apply){console.log('预检完成，加 --apply 才创建候选库');process.exit(0);}
+fs.mkdirSync(OUT_DIR,{recursive:true});
+protect();
+// ATTACH 可能在源文件旁新建 SQLite 临时日志。先复制只读输入，结束后只移除本次的三个副本。
+const inputs=[];
+for(const [key,file] of Object.entries(DB_FILES)){
+  const copy=path.join(OUT_DIR,'.input-'+key+'.db');
+  atomicCopy(file,copy,sha256(file));
+  checkSnapshot(file);
+  inputs.push(copy);
+  DB_FILES[key]=copy;
+}
+if(fs.existsSync(cache))atomicCopy(cache,path.join(OUT_DIR,'images.db'),sha256(cache));
 
 // ============ 1. 构建精简题库库 ============
 console.log('① 构建精简题库 tiku_app.db …');
 const out = path.join(OUT_DIR, 'tiku_app.db');
-if (fs.existsSync(out)) fs.unlinkSync(out);
+fs.closeSync(fs.openSync(out,'wx'));
 const db = new DatabaseSync(out);
 db.exec('PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;');
 db.exec(`ATTACH DATABASE ${JSON.stringify(DB_FILES.tiku)} AS tiku`);
@@ -153,16 +188,16 @@ try {
   console.log('   ! 跳过 question_keypoints：' + e.message + '（先跑 tools/import-keypoints-from-deep.mjs --apply）');
 }
 db.exec('DETACH tiku; DETACH practice; DETACH materials;');
+for(const file of inputs)fs.unlinkSync(file);
 db.exec('VACUUM;');
 db.close();
 
 // ============ 2. gzip 压缩 ============
 console.log('② gzip 压缩 …');
-function gzipFile(src) {
-  const buf = zlib.gzipSync(fs.readFileSync(src), { level: 9 });
-  fs.writeFileSync(src + '.gz', buf);
+async function gzipFile(src) {
+  await pipeline(fs.createReadStream(src),zlib.createGzip({level:9}),fs.createWriteStream(src+'.gz',{flags:'wx'}));
 }
-gzipFile(out);
+await gzipFile(out);
 
 // ============ 3. 公式图下载 → images.db ============
 const imagesDbPath = path.join(OUT_DIR, 'images.db');
@@ -195,7 +230,7 @@ for (const r of rows) {
 console.log(`   公式图 ${formulaKeys.size} 张 / 真图形 ${realImageUrls.size} 个 URL（题干+选项+解析）`);
 
 // 3.2 断点续传：跳过已下载的 key
-const existing = new Set(imgDb.prepare('SELECT key FROM images').all().map((r) => r.key));
+const existing = new Set(imgDb.prepare('SELECT key FROM images WHERE length(blob)>0').all().map((r) => r.key));
 const todo = [...formulaKeys].filter((k) => !existing.has(k));
 if (SKIP_DOWNLOAD) {
   console.log(`   --skip-download：跳过下载（已有 ${existing.size}，待下 ${todo.length}）`);
@@ -203,8 +238,7 @@ if (SKIP_DOWNLOAD) {
   const limit = Math.min(todo.length, MAX_DOWNLOADS);
   console.log(`   开始下载 ${limit} 张公式图（并发 20，失败自动重试 2 次）…`);
   const failLog = path.join(OUT_DIR, 'download-fail.log');
-  const fails = fs.existsSync(failLog) ? fs.readFileSync(failLog, 'utf8').split('\n').filter(Boolean) : [];
-  const failSet = new Set(fails);
+  const fails=[];
   let done = 0, okCount = 0;
   const CONCURRENCY = 20;
 
@@ -212,12 +246,20 @@ if (SKIP_DOWNLOAD) {
     return new Promise((resolve) => {
       const url = `https://fb.fbstatic.cn/api/planet/accessories/formulas?latex=${encodeURIComponent(key)}`;
       const attempt = (left) => {
+        let settled=false;
         const req = https.get(url, { headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://tiku.fenbi.com/' } }, (res) => {
           if (res.statusCode !== 200) { res.resume(); return finish(left, `HTTP ${res.statusCode}`); }
           const chunks = [];
-          res.on('data', (c) => chunks.push(c));
+          let size=0;
+          res.on('data', (c) => {
+            size+=c.length;
+            if (size>200*1024) { finish(left,'超限');res.destroy(); }
+            else chunks.push(c);
+          });
           res.on('end', () => {
+            if(settled)return;
             const buf = Buffer.concat(chunks);
+            if(!buf.length || !/^image\//i.test(res.headers['content-type'] || ''))return finish(left,'非图片');
             if (buf.length > 200 * 1024) return finish(left, '超限');
             imgDb.prepare('INSERT OR REPLACE INTO images (key, mime, blob) VALUES (?, ?, ?)')
               .run(key, res.headers['content-type'] || 'image/png', buf);
@@ -228,6 +270,8 @@ if (SKIP_DOWNLOAD) {
         req.on('error', () => finish(left, 'net'));
         req.setTimeout(15000, () => { req.destroy(); finish(left, 'timeout'); });
         function finish(left2, reason) {
+          if(settled)return;
+          settled=true;
           if (!left2) { done++; okCount++; resolve(); }
           else if (left2 > 1) attempt(left2 - 1);
           else { done++; fails.push(key); resolve(); }
@@ -262,10 +306,12 @@ if (SKIP_DOWNLOAD) {
   fs.writeFileSync(failLog, fails.join('\n'));
   console.log(`   下载完成：成功 ${imgDb.prepare('SELECT COUNT(*) c FROM images').get().c} 张，失败 ${fails.length} 张（详见 ${path.basename(failLog)}）`);
 }
+const available=new Set(imgDb.prepare('SELECT key FROM images WHERE length(blob)>0').all().map(r=>r.key));
+const missingFormulas=[...formulaKeys].filter(k=>!available.has(k)).length;
 imgDb.exec('VACUUM;');
 imgDb.close();
 tdb.close();
-gzipFile(imagesDbPath);
+await gzipFile(imagesDbPath);
 
 // ============ 4. 验证：关键查询 SQL 跑通 ============
 console.log('④ 验证关键查询 …');
@@ -313,7 +359,8 @@ console.log('⑤ 体积报告 …');
 const size = (f) => { const s = fs.statSync(f).size; return { bytes: s, mb: +(s / 1048576).toFixed(2) }; };
 const report = {
   builtAt: new Date().toISOString(),
-  images: { formulas: formulaKeys.size, realImages: realImageUrls.size, downloaded: imgDbCount(imagesDbPath) },
+  candidateOnly:true,
+  images: { formulas: formulaKeys.size, missingFormulas, realImages: realImageUrls.size, downloaded: imgDbCount(imagesDbPath) },
   files: {},
 };
 function imgDbCount(p) {
@@ -337,9 +384,9 @@ fs.writeFileSync(path.join(OUT_DIR, 'report.json'), JSON.stringify(report, null,
 console.log('\n════════ 打包完成 ════════');
 console.log(`输出目录: ${OUT_DIR}`);
 for (const [f, s] of Object.entries(report.files)) console.log(`  ${f.padEnd(16)} ${String(s.mb).padStart(8)} MB`);
-console.log(`资源合计: ${report.totalMb} MB（目标 ≤60MB）`);
+console.log(`资源合计: ${report.totalMb} MB（候选库，不发布）`);
 console.log(`验证: 随机出题 ${report.verification.randomQuestions.count} 题 / 单题 ${report.verification.singleQuestion} / 章节组 ${report.verification.chapterTree.groups} / 材料 ${report.verification.materials} 块`);
-if (imgDbCount(imagesDbPath) < formulaKeys.size) {
-  console.warn(`⚠ 公式图未全部下载成功（${imgDbCount(imagesDbPath)}/${formulaKeys.size}），请重跑本脚本续传`);
+if (missingFormulas) {
+  console.warn(`⚠ 公式图未全部下载成功（${formulaKeys.size-missingFormulas}/${formulaKeys.size}），用新目录配合 --cache 指定本次的 images.db 续传`);
   process.exitCode = 2;
 }

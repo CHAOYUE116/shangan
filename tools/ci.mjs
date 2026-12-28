@@ -12,6 +12,9 @@
  *   node tools/ci.mjs --fast     只查语法 + JSON（秒级，提交前跑）
  */
 import fs from 'node:fs';
+import {verifyVersions} from './lib/project-version.mjs';
+import {validateManifest} from './lib/release-manifest.mjs';
+import {CATALOG_SCHEMA,unpack} from '../public/lib/catalog.js';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -48,10 +51,11 @@ const walk = (dir) => {
     else if (/\.(js|mjs)$/.test(ent.name)) jsFiles.push(full);
   }
 };
-for (const d of ['public/next', 'public/lib', 'public', 'tools']) {
+for (const d of ['public', 'tools', 'lib']) {
   const abs = R(d);
   if (fs.existsSync(abs)) walk(abs);
 }
+jsFiles.push(R('server.mjs'),...fs.readdirSync(ROOT).filter(f=>/^test-.+\.mjs$/.test(f)).map(R));
 const uniq = [...new Set(jsFiles)];
 for (const f of uniq) {
   try {
@@ -75,13 +79,28 @@ const readJson = (p) => {
 const qc = readJson('public/next/qc-counts.json');
 if (qc && qc.subjects) {
   const subs = Object.keys(qc.subjects);
+  if(qc.schema!==CATALOG_SCHEMA || !qc.catalog?.scopes || !qc.catalog?.units || subs.length!==5) bad('请重新生成 qc-counts.json');
+  for(const subject of subs) {
+    const ids=new Set(unpack(qc.catalog?.available?.[subject]));
+    const tree=qc.subjects[subject].tree||[];
+    const actual=tree.flatMap(g=>g.subs.flatMap(s=>unpack(s.ids)));
+    if(ids.size!==qc.catalog?.subjects?.[subject]?.questions || actual.length!==ids.size ||
+       new Set(actual).size!==ids.size || actual.some(id=>!ids.has(id))) bad(subject+' 目录漏题或重复');
+  }
   const kpTotal = subs.reduce((s, k) => s + (qc.subjects[k].kps || []).length, 0);
   ok(`qc-counts.json：${subs.length} 个科目 / ${kpTotal} 条考点预计算`);
   if (!kpTotal) bad('qc-counts.json 里没有 kps（考点预计算丢了，按考点练会退回 11 秒的库查询）');
 } else if (qc) bad('qc-counts.json 缺少 subjects');
 
 const manifest = readJson('release/manifest.json');
+try {
+  const coreOnly=!fs.existsSync(R('../app-shangan/android/app/build.gradle'));
+  const {version,versionCode}=verifyVersions(ROOT,{coreOnly,manifest});
+  ok((coreOnly?'核心':'核心与 Android')+' 版本 '+version+' ('+versionCode+')');
+}catch(e){bad(e.message);}
 if (manifest && manifest.app && manifest.tiku) {
+  try{validateManifest(manifest);}catch(e){bad('发布清单 '+e.message);}
+  if(qc?.version!==manifest.tiku.dbVersion)bad('目录版本与发布清单不符');
   const a = manifest.app;
   if (!a.version || !a.versionCode) bad('manifest.app 缺少 version / versionCode');
   else ok(`manifest.app ${a.version}(${a.versionCode})`);

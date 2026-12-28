@@ -17,8 +17,10 @@
  */
 'use strict';
 
+import {alreadySaved} from './lib/records.js';
 const DEFAULT_DB = 'kaogong-app';
-const DEFAULT_VERSION = 4; // 4：新增 essays（申论/综应批改记录，2026-11-11）
+export const DEFAULT_VERSION = 6; // 仅增表、加索引，保留 v1–5 中的全部行
+const JOURNAL = 'import_journal';
 const STORES = ['records', 'favorites', 'custom_batches', 'custom_questions', 'notes', 'essays'];
 
 function newId() {
@@ -41,6 +43,7 @@ export function createIdbStore(opts = {}) {
   const dbName = opts.dbName || DEFAULT_DB;
   const version = opts.version || DEFAULT_VERSION;
   let dbPromise = null;
+  let history=null, releaseHistory;
   let closed = false;
 
   function open() {
@@ -52,11 +55,20 @@ export function createIdbStore(opts = {}) {
       const req = indexedDB.open(dbName, version);
       req.onupgradeneeded = () => {
         const db = req.result;
+        if (!db.objectStoreNames.contains(JOURNAL)) db.createObjectStore(JOURNAL);
         for (const s of STORES) {
           if (!db.objectStoreNames.contains(s)) db.createObjectStore(s); // 无 keyPath，显式 key
         }
+        const records = req.transaction.objectStore('records');
+        if (!records.indexNames.contains('question_paper_day')) records.createIndex('question_paper_day',['question_id','paper_id','local_day']);
+        for (const field of ['question_id','created_at','attempt_id','paper_id','local_day']) {
+          if (!records.indexNames.contains(field)) records.createIndex(field, field);
+        }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        req.result.onversionchange = () => { req.result.close(); dbPromise = null; };
+        resolve(req.result);
+      };
       req.onerror = () => reject(req.error || new Error(`打开 IndexedDB ${dbName} 失败`));
       req.onblocked = () => reject(new Error(`IndexedDB ${dbName} 被其他连接阻塞`));
     });
@@ -69,7 +81,9 @@ export function createIdbStore(opts = {}) {
     return new Promise((resolve, reject) => {
       let t;
       try {
-        t = db.transaction(kind, mode);
+        const mutating = mode === 'readwrite' && kind !== JOURNAL;
+        t = db.transaction(mutating ? [kind, JOURNAL] : kind, mode);
+        if (mutating) t.objectStore(JOURNAL).put(newId(), 'revision');
       } catch (e) {
         reject(e);
         return;
@@ -84,7 +98,7 @@ export function createIdbStore(opts = {}) {
         return;
       }
       t.oncomplete = () => resolve(fnResult);
-      t.onerror = () => reject(t.error);
+      t.onerror = () => { /* 等待 abort 才允许外部恢复 */ };
       t.onabort = () => reject(t.error || new Error('事务中止'));
     });
   }
@@ -112,6 +126,11 @@ export function createIdbStore(opts = {}) {
     const rows = await tx(kind, 'readonly', (s) => {
       const out = [];
       return new Promise((resolve) => {
+        if(typeof s.getAll==='function') {
+          const request=s.getAll();
+          request.onsuccess=()=>resolve(request.result);
+          return;
+        }
         const req = s.openCursor();
         req.onsuccess = () => {
           const cur = req.result;
@@ -123,7 +142,139 @@ export function createIdbStore(opts = {}) {
     return rows;
   }
 
+  // 事务中只排队 IndexedDB 请求。摘要、技能库与 localStorage 在事务外处理。
+  async function journalRead(key) {
+    let req;
+    await tx(JOURNAL, 'readonly', (store) => { req = store.get(key); });
+    return req.result;
+  }
+
+  async function journalWrite(kinds, execute) {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const t = db.transaction([JOURNAL, ...kinds], 'readwrite');
+      const journal = t.objectStore(JOURNAL);
+      const pending = journal.get('pending');
+      const revision = journal.get('revision');
+      let failure;
+      t.oncomplete = () => resolve();
+      t.onabort = () => reject(failure || t.error || new Error('导入事务中止'));
+      revision.onsuccess = () => {
+        try { execute(t, journal, pending.result, revision.result); }
+        catch (e) { failure = e; try { t.abort(); } catch { /* 浏览器已中止 */ } }
+      };
+    });
+  }
+
   return {
+    journalRead,
+    // 仅供统计和列表只读使用。导入、手动归档、别的页面写入都会改变 revision。
+    // 合并同一屏的并行读取，短时间内复用快照，空闲后释放。导出始终重新读库。
+    async recordSnapshot() {
+      const revision=await journalRead('revision');
+      if(!history || history.revision!==revision) {
+        const state=history={revision};
+        state.promise=readAll('records').then(rows=>state.rows=rows,error=>{
+          if(history===state)history=null;
+          throw error;
+        });
+      }
+      clearTimeout(releaseHistory);
+      releaseHistory=setTimeout(()=>{history=null;},30000);
+      return history.promise;
+    },
+    // 追加、去重与版本号在同一个读写事务中。回调只排 IDB 请求，中途不等待 UI 或桥接 I/O。
+    async appendRecords(rows) {
+      if (!rows.length) return [];
+      const db=await open();
+      return new Promise((resolve,reject)=>{
+        const t=db.transaction(['records',JOURNAL],'readwrite');
+        const records=t.objectStore('records'),journal=t.objectStore(JOURNAL);
+        let failure;
+        const inserted=[];
+        const prior=journal.get('revision'),next=newId();
+        t.oncomplete=()=>{
+          if(inserted.length && history?.rows && history.revision===prior.result) {
+            history.rows.push(...inserted);
+            history.revision=next;
+          }
+          resolve(inserted);
+        };
+        t.onabort=()=>reject(failure||t.error||Error('作答事务中止'));
+        const pending=journal.getKey('pending');
+        const counter=journal.get('event_order');
+        const reads=rows.map(row=>{
+          if(row.attempt_id) return [records.index('attempt_id').get(row.attempt_id),records.get(row.id)];
+          const idx=records.index('question_id');
+          const requests=[idx.getAll(row.question_id)];
+          if(typeof row.question_id==='number') requests.push(idx.getAll(String(row.question_id)));
+          return requests;
+        });
+        reads[reads.length-1].slice(-1)[0].onsuccess=()=>{
+          try {
+            if(pending.result)throw Error('正在恢复数据，完成后请重试');
+            let order=Number(counter.result)||0;
+            for(const [i,row] of rows.entries()) {
+              const previous=reads[i].flatMap(r=>[r.result].flat()).filter(Boolean);
+              if(alreadySaved(row,previous.concat(inserted)))continue;
+              const value={...row,id:row.id??newId(),event_order:++order};
+              records.add(value,value.id);
+              inserted.push(value);
+            }
+            if(inserted.length) {
+              journal.put(order,'event_order');
+              journal.put(next,'revision');
+            }
+          }catch(e){failure=e;try{t.abort();}catch{}}
+        };
+      });
+    },
+    async getBackupKey(create) {
+      const existing = await journalRead('config-key');
+      if (existing) return existing;
+      if (!create) throw new Error('本机恢复密钥不可用');
+      const key = await crypto.subtle.generateKey({ name:'AES-GCM', length:256 }, false, ['encrypt','decrypt']);
+      await tx(JOURNAL, 'readwrite', store => { store.add(key, 'config-key'); });
+      return journalRead('config-key');
+    },
+    async prepareImport(entry) {
+      await journalWrite([], (_, journal, pending, revision) => {
+        if (pending) throw new Error('已有未结束的导入，请重新打开应用完成恢复');
+        if (entry.revision !== revision) throw new Error('准备导入期间数据已变化，请重新预览');
+        journal.add(entry, 'pending');
+      });
+    },
+    async cancelImport(token) {
+      await journalWrite([], (_, journal, pending) => {
+        if (pending?.token !== token) throw new Error('导入标识不匹配');
+        journal.delete('pending');
+      });
+    },
+    async commitImport(token, tables, replace, undo) {
+      const jobs = Object.entries(tables).map(([kind, rows]) => {
+        if (!STORES.includes(kind) || !Array.isArray(rows)) throw new Error('导入表错误 ' + kind);
+        const seen = new Set();
+        return [kind, rows.map((row) => {
+          const value = { ...row };
+          const key = rowKey(kind, value);
+          if (replace && seen.has(key)) throw new Error('备份中主键重复 ' + kind);
+          seen.add(key);
+          return {key, value};
+        })];
+      });
+      await journalWrite(jobs.map(([kind]) => kind), (t, journal, pending, revision) => {
+        if (!pending || pending.token !== token) throw new Error('找不到本次导入的恢复点');
+        if (pending.revision !== revision) throw new Error('导入期间有其他写入，已取消导入');
+        for (const [kind, rows] of jobs) {
+          const target = t.objectStore(kind);
+          if (replace) target.clear();
+          for (const { key, value } of rows) target.put(value, key);
+        }
+        journal.put(undo ? null : pending.snapshot, 'undo');
+        journal.delete('pending');
+        journal.put(newId(), 'revision');
+      });
+    },
     async getAll(kind) {
       return readAll(kind);
     },
@@ -191,6 +342,7 @@ export function createIdbStore(opts = {}) {
     },
 
     async close() {
+      clearTimeout(releaseHistory);history=null;
       if (dbPromise) {
         const db = await dbPromise.catch(() => null);
         if (db) db.close();

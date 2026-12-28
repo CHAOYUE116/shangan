@@ -1,58 +1,19 @@
-# 纠错上报中转站
+# 上岸纠错接收端
 
-App 里点「纠错」→ 选原因 → 提交 → 自动在仓库里开一条 Issue（带题目快照）。
-**App 里不存 token，用户也不需要 GitHub 账号。**
+## 公开摘要
 
-## 一、建一个只有 issues 权限的 token
+当前打包配置只在用户预览并确认后向 ntfy.sh 公共频道发送题号、卷号和问题类型。其他人可能阅读或保存这些字段。建议答案和文字说明仅用于本机草稿与手动复制。新版忽略远端切换地址指令。旧版排队记录留在「我的 → 纠错草稿」，不再自动重试。
 
-1. GitHub → Settings → Developer settings → **Fine-grained tokens** → Generate new token
-2. Repository access：只选 `chaoyue116/shangan-app`
-3. Permissions → **Issues: Read and write**（其它全空）
-4. 生成后复制 `github_pat_…`
+维护人员可手动运行 `node tools/pull-feedback.mjs --since 6h` 查看数量。加 `--json` 仅输出去重后的摘要，需要归档时用 `--append` 指定已有私人目录中的独立 JSONL 文件。命令拒绝向代码仓库追加。旧格式消息也只提取摘要。本地导出的文件由操作人员保管和按期清除，没有后台任务。工作流只有手动入口和读取权限。
 
-## 二、部署（三分钟，免费额度够用）
+## 私有详细反馈
 
-```bash
-cd tools/feedback-worker
-npm i -g wrangler
-wrangler login
+1. 在 Cloudflare 为该 Worker 单独创建 KV 命名空间，将绑定名设为 `FEEDBACK`。仅授予负责纠错的人员访问权限，配置请求限流。配置示例见 `wrangler.toml`。
+2. 配置实际前端来源，默认 `https://localhost`。原生客户端也可发出没有 Origin 头的请求。来源校验不等于身份鉴别。接口为匿名写入，禁止在客户端放置管理令牌。
+3. 将 Worker 部署到自己的 HTTPS 域名。检查 `/health`，未绑定 KV 时返回 503。处理人员通过受限的 KV 控制台读取记录，纠错内容按 30 天过期，不提供公开查询，不创建 Issue。详见 [KV 过期设置](https://developers.cloudflare.com/kv/api/write-key-value-pairs/)。
+4. 在 `public/lib/feedback.js` 把 `INBOX` 设置为该域名的 `/report` 地址后同步并重新打包。先用测试配置核对预览内容和回执，失败时不会切换到公开渠道。恢复空配置即可回到仅发摘要模式。
+5. 旧版配置、旧工作流及历史提交需要单独处理。确认新服务生效后再由维护者撤销旧 Issue 令牌。当前源码修改不会撤销任何远端凭据、部署 Worker 或重写历史。
 
-wrangler secret put ISSUE_TOKEN     # 粘贴上一步的 token
-wrangler secret put REPO            # chaoyue116/shangan-app
-wrangler secret put LABEL           # 可选，默认「用户纠错」
+## 本地验证
 
-wrangler deploy
-```
-
-输出里会有一行 `https://shangan-feedback.<你的子域>.workers.dev`。
-
-## 三、接到 App 上
-
-打开 `public/next/app.js`，把这一行的空串换成上面的地址：
-
-```js
-const FEEDBACK_API = '';   // 例：'https://shangan-feedback.xxx.workers.dev'
-```
-
-然后重新打包（`node tools/bump-version.mjs …` → `node tools/build-apk.mjs`）。
-
-没配也能用：点提交时会**复制一段整理好的文本**，并打开 GitHub 的「新建 Issue」预填页面，用户自己点一次「Submit」即可。
-
-## 四、自测
-
-```bash
-curl -X POST https://shangan-feedback.xxx.workers.dev/report \
-  -H 'content-type: application/json' \
-  -d '{"questionId":"2065320","reasons":["material","image"],"note":"材料没了","question":{"id":2065320,"chapter":"资料分析"}}'
-```
-
-返回 `{"ok":true,"issue":123,"url":"..."}` 就通了。
-
-## 五、上报内容
-
-- 题号、原因（材料缺失 / 图片缺失·打不开 / 选项缺失或错位 / 答案错误 / 解析错误 / 分类·模块不对 / 题干错别字 / 重复题 / 题目过时 / 其他）
-- 用户补充说明、用户认为的正确答案
-- 题目快照（题干、选项、答案、解析前若干字、材料长度、图片数、来源）
-- 设备、App 版本、题库版本、时间
-
-GitHub 侧建议给 `用户纠错` 这个 label 建一个 Project 视图，处理完关掉即可。
+`node test-feedback.mjs` 使用内存 KV，`node test-app-feedback.mjs` 通过浏览器模拟原生发送，两者都不向真实接收端发消息。

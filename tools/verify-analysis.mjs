@@ -21,7 +21,7 @@ const arg = (n, d = null) => { const i = argv.indexOf('--' + n); return i >= 0 &
 const COURSE = arg('course', null);
 const LIMIT = Number(arg('limit', 400));
 
-const db = new DatabaseSync(path.resolve(ROOT, 'tiku.db'));
+const db = new DatabaseSync(path.resolve(ROOT, 'tiku.db'),{readOnly:true});
 const LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
 const subOf = { syzc: '事业编·职测', sydw: '事业编·公基', zhyynl: '事业编·综应', shenlun: '公务员·申论', xingce: '公务员·行测' };
 const SUB = COURSE ? subOf[COURSE] : null;

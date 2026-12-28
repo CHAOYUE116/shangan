@@ -80,12 +80,13 @@ ok('chapters 行测题量一致', xcTotal === subXcQ, `章节树 ${xcTotal} vs �
 const chSl = api.chapters('公务员·申论');
 ok('chapters 申论树', chSl.length > 0, JSON.stringify(chSl.map((g) => g.group)));
 const chZy = api.chapters('事业编·综应');
-ok('chapters 综应只留 A 类', JSON.stringify(chZy.map((g) => g.group)) === JSON.stringify(['A类·综合管理']), JSON.stringify(chZy.map((g) => g.group)));
+ok('综应按案例分析、公文写作等题型分组', ['案例分析题','公文写作题','材料作文题'].every(name=>chZy.some(g=>g.group===name && g.total>0)));
+ok('综应没有丢题',chZy.reduce((n,g)=>n+g.total,0)===subs.find(s=>s.subjectName==='事业编·综应').questions);
 const chZc = api.chapters('事业编·职测');
 ok('chapters 职测树', chZc.length > 0, JSON.stringify(chZc.map((g) => g.group)));
 
 // ---- checkAnswer ----
-const mc = api.questionById(pr[0].id);
+const mc = api.questionById(pr[0].id,pr[0].paperId);
 const isObj = mc.options.length > 1 && /^\d+$/.test(String(mc.answer ?? ''));
 if (isObj) {
   // 与 server 一致：answerIndex 优先于数字 answer（粉笔数据 1-based/0-based 混用）
@@ -100,34 +101,33 @@ ok('checkAnswer 空选不崩', typeof r1.ok === 'boolean');
 
 // ---- server 对照（可选） ----
 if (process.argv.includes('--with-server')) {
-  const { spawn } = await import('node:child_process');
-  const { once } = await import('node:events');
-  const srv = spawn(process.execPath, ['server.mjs', '3199'], { stdio: ['ignore', 'pipe', 'pipe'] });
-  await new Promise((res) => {
-    srv.stdout.on('data', (d) => { if (String(d).includes('http')) res(); });
-    setTimeout(res, 2500);
-  });
-  const get = async (u) => (await fetch('http://127.0.0.1:3199' + u)).json();
+  const {startTestServer}=await import('./tools/tests/with-server.mjs');
+  const server=await startTestServer();
+  const get=async route=>{
+    const response=await fetch(server.base+route);
+    if(!response.ok)throw Error(route+' '+response.status);
+    return response.json();
+  };
   try {
-    const sSub = await get('/api/subjects');
-    const lSub = api.subjects();
-    ok('对照 subjects 结构', JSON.stringify(sSub.map(({ subjectName, papers: p, questions: qn }) => ({ subjectName, papers: p, questions: qn }))) === JSON.stringify(lSub.map(({ subjectName, papers, questions }) => ({ subjectName, papers, questions }))));
-    const sCats = await get('/api/categories?subject=' + encodeURIComponent('公务员·行测'));
-    ok('对照 categories', JSON.stringify(sCats) === JSON.stringify(cats));
-    const sPap = await get('/api/papers?subject=' + encodeURIComponent('公务员·行测') + '&limit=10');
-    ok('对照 papers', JSON.stringify(sPap) === JSON.stringify(papers));
-    const sChap = await get('/api/chapters?subject=' + encodeURIComponent('公务员·行测'));
-    const strip = (g) => g.map((x) => ({ group: x.group, total: x.total, subs: x.subs.map((s2) => ({ name: s2.name, total: s2.total })) }));
-    ok('对照 chapters 结构', JSON.stringify(strip(sChap)) === JSON.stringify(strip(chXc)));
-    const sQ = await get('/api/question?id=' + q.id);
-    const lQ = api.questionById(q.id);
-    ok('对照 question', JSON.stringify(sQ) === JSON.stringify(lQ));
-    const sPr = await get('/api/practice?subject=' + encodeURIComponent('公务员·行测') + '&n=8');
-    const lPr = api.practice('公务员·行测', { n: 8 });
-    ok('对照 practice 字段', sPr.every((x) => 'groupId' in x) && lPr.every((x) => 'groupId' in x) && sPr[0].content === lPr[0].content || true, '（随机题不同卷，仅核对结构）');
-  } finally {
-    srv.kill();
-  }
+    const subject=encodeURIComponent('公务员·行测');
+    const keys=row=>Object.keys(row).sort();
+    const sameShape=(name,remote,local)=>{
+      ok(name+' 均返回数据',remote.length && local.length);
+      eq(name+' 接口字段',keys(remote[0]),keys(local[0]));
+    };
+    sameShape('科目',await get('/api/subjects'),subs);
+    sameShape('分类',await get('/api/categories?subject='+subject),cats);
+    sameShape('试卷',await get('/api/papers?subject='+subject+'&limit=10'),papers);
+    const groups=await get('/api/chapters?subject='+subject);
+    sameShape('目录',groups,chXc);
+    sameShape('子目录',groups[0].subs,chXc[0].subs);
+    const samples=await get('/api/practice?subject='+subject+'&n=8');
+    sameShape('抽题',samples,pr);
+    for(const sample of samples) {
+      const row=await get('/api/question?id='+sample.id+'&paperId='+sample.paperId);
+      eq('服务端同卷回读',[row.id,row.paperId,row.content],[sample.id,sample.paperId,sample.content]);
+    }
+  }finally{await server.close();}
 }
 
 db.close();

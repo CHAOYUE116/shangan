@@ -1,105 +1,60 @@
 #!/usr/bin/env node
-/**
- * 拉取 App 端「纠错」上报（ntfy.sh 公共话题）。
- *
- *   node tools/pull-feedback.mjs                # 拉最近 12 小时的
- *   node tools/pull-feedback.mjs --since 24h    # 指定时间窗
- *   node tools/pull-feedback.mjs --json         # 原样输出 JSON
- *   node tools/pull-feedback.mjs --append feedback/feedback.jsonl   # 追加落盘（按消息 id 去重，长期留档）
- *
- * 话题名跟 public/next/app.js 里的 FEEDBACK_TOPIC 保持一致（用 --topic 覆盖）。
- * ntfy 公共服务器默认只缓存 12 小时 → 用 --append + 定时任务（.github/workflows/feedback-collect.yml）
- * 把它变成永久档案：每半小时搬一次，git 历史就是数据库。
- */
+// 手动拉取公开摘要。仅保留题号、卷号、类型和去重标识，兼容旧消息而不导出旧题干与说明。
 import fs from 'node:fs';
 import path from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {minimal,TOPIC} from '../public/lib/feedback.js';
 
-const args = process.argv.slice(2);
-const arg = (k, d = '') => {
-  const i = args.indexOf('--' + k);
-  return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : d;
-};
-const flag = (k) => args.includes('--' + k);
-
-const TOPIC = arg('topic', 'shangan-fb-9d41k7');
-const SINCE = arg('since', '12h');
-const BASE = arg('base', 'https://ntfy.sh');
-
-const url = `${BASE}/${TOPIC}/json?poll=1&since=${encodeURIComponent(SINCE)}`;
-const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
-if (!res.ok) {
-  console.error('拉取失败：HTTP', res.status);
-  process.exit(1);
-}
-const text = await res.text();
-const rows = text.trim() ? text.trim().split('\n').map((l) => JSON.parse(l)) : [];
-const msgs = rows.filter((r) => r.event === 'message');
-
-if (flag('json')) {
-  console.log(JSON.stringify(msgs, null, 2));
-  process.exit(0);
+export function summaries(text){
+  const unique=new Map();
+  for(const line of text.split('\n')){
+    try{
+      const row=JSON.parse(line);
+      if(row.event!=='message' || !/^[a-zA-Z0-9_-]{1,80}$/.test(row.id))continue;
+      const payload=JSON.parse(String(row.message||'').split('\n---\n').pop());
+      const item=minimal(payload);
+      unique.set(row.id,{id:row.id,time:Number(row.time)||0,...item});
+    }catch{ /* 无效或与本项目无关的消息 */ }
+  }
+  return [...unique.values()];
 }
 
-const out = [];
-const raw = [];
-for (const m of msgs) {
-  const body = String(m.message || '');
-  let payload = null;
-  try {
-    payload = body.includes('\n---\n') ? JSON.parse(body.split('\n---\n').pop()) : null;
-  } catch { payload = null; }
-  raw.push({ id: m.id, time: m.time, title: m.title, payload });
-  out.push({
-    time: new Date((m.time || 0) * 1000).toISOString(),
-    questionId: payload?.questionId || '',
-    reasons: (payload?.reasons || []).join('|'),
-    note: payload?.note || '',
-    expect: payload?.expect || '',
-    chapter: payload?.question?.chapter || '',
-    source: payload?.question?.source || '',
-    version: payload?.version || '',
-    dbVersion: payload?.dbVersion || '',
-  });
-}
-
-if (!out.length) {
-  console.log(`话题 ${TOPIC} 最近 ${SINCE} 没有新纠错。`);
-  if (!arg('append')) process.exit(0);
-}
-
-// 长期留档：按 ntfy 消息 id 去重追加到 jsonl（git 历史即数据库）
-const appendTo = arg('append');
-if (appendTo && raw.length) {
-  fs.mkdirSync(path.dirname(appendTo), { recursive: true });
-  const seen = new Set();
-  if (fs.existsSync(appendTo)) {
-    for (const l of fs.readFileSync(appendTo, 'utf8').split('\n')) {
-      if (!l.trim()) continue;
-      try { seen.add(JSON.parse(l).id); } catch { /* ignore */ }
+export function appendSummary(filename,items){
+  const destination=path.resolve(filename);
+  if(!destination.endsWith('.jsonl'))throw Error('摘要文件需要使用 .jsonl 扩展名');
+  const parent=fs.realpathSync(path.dirname(destination));
+  for(let dir=parent;;dir=path.dirname(dir)){
+    if(fs.existsSync(path.join(dir,'.git')) || (fs.existsSync(path.join(dir,'public','next')) && fs.existsSync(path.join(dir,'server.mjs'))))
+      throw Error('请在代码仓库以外的私人目录保存摘要');
+    if(path.dirname(dir)===dir)break;
+  }
+  const known=new Set();
+  if(fs.existsSync(destination)){
+    const s=fs.lstatSync(destination);
+    if(!s.isFile() || s.isSymbolicLink() || s.nlink!==1)throw Error('需要普通文件');
+    for(const line of fs.readFileSync(destination,'utf8').split('\n')){
+      if(!line.trim())continue;
+      const row=JSON.parse(line);
+      if(!row.id || !row.questionId || row.payload||row.note||row.question)throw Error('请为公开摘要指定单独的新文件');
+      known.add(row.id);
     }
   }
-  const fresh = raw.filter((r) => r.id && !seen.has(r.id));
-  if (fresh.length) {
-    fs.appendFileSync(appendTo, fresh.map((r) => JSON.stringify(r)).join('\n') + '\n');
-    console.log(`新增 ${fresh.length} 条 → ${appendTo}（累计 ${seen.size + fresh.length} 条）`);
-  } else {
-    console.log(`没有新条目（累计 ${seen.size} 条）`);
-  }
+  const fresh=items.filter(row=>!known.has(row.id));
+  if(fresh.length)fs.appendFileSync(destination,fresh.map(row=>JSON.stringify(row)).join('\n')+'\n',{mode:0o600});
+  return fresh.length;
 }
 
-if (!out.length) process.exit(0);
-
-const dir = 'report';
-fs.mkdirSync(dir, { recursive: true });
-const day = new Date().toISOString().slice(0, 10);
-const csv = path.join(dir, `feedback-${day}.csv`);
-const head = '时间,题号,原因,期望,说明,模块,来源,版本,题库\n';
-const line = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-const body = out.map((o) => [o.time, o.questionId, o.reasons, o.expect, o.note, o.chapter, o.source, o.version, o.dbVersion].map(line).join(',')).join('\n');
-fs.writeFileSync(csv, head + body + '\n');
-
-console.log(`共 ${out.length} 条，已写入 ${csv}`);
-const byQ = new Map();
-for (const o of out) byQ.set(o.questionId, (byQ.get(o.questionId) || 0) + 1);
-console.log('重复最多的题目：', [...byQ.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([q, n]) => `${q}×${n}`).join('  '));
-console.log('原因分布：', [...out.reduce((m, o) => m.set(o.reasons || '(未选)', (m.get(o.reasons || '(未选)') || 0) + 1), new Map())].map(([k, v]) => `${k}:${v}`).join('  '));
+async function run(args){
+  const arg=(key,value='')=>{const i=args.indexOf('--'+key);return i>=0?args[i+1]:value;};
+  const since=arg('since','12h');
+  if(!/^\d{1,3}[mhd]$/.test(since))throw Error('请指定有效时间范围');
+  if(args.some(s=>['--topic','--base'].includes(s)))throw Error('只可读取本版本公开摘要频道');
+  const url='https://ntfy.sh/'+TOPIC+'/json?poll=1&since='+since;
+  const res=await fetch(url,{signal:AbortSignal.timeout(20000),redirect:'error'});
+  if(!res.ok)throw Error('读取摘要失败 '+res.status);
+  const data=summaries(await res.text());
+  if(args.includes('--append'))console.log('新增公开摘要',appendSummary(arg('append'),data));
+  if(args.includes('--json'))console.log(JSON.stringify(data,null,2));
+  else console.log('收到公开纠错摘要',data.length);
+}
+if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href)await run(process.argv.slice(2));

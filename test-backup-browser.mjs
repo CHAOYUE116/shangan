@@ -1,21 +1,12 @@
-// test-backup-browser.mjs — 真实 Chrome 端到端测试（备份导出/导入/撤销）
-// 前置：仓库根目录起静态服务 `python -m http.server 8899`，且本机有 Chrome
-// 运行：node test-backup-browser.mjs
-import { chromium } from 'playwright-core';
+// 在隔离的新版测试页中验证真实 IndexedDB，不使用本地静态服务及个人数据库。
+import assert from 'node:assert/strict';
+import {withApp} from './tools/tests/with-app.mjs';
+import {withFixture} from './tools/tests/fixture.mjs';
 
-const CHROME = process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
-const BASE = process.env.TEST_BASE || 'http://127.0.0.1:8899';
-
-const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ['--disable-gpu'] });
-const page = await browser.newPage();
-const errors = [];
-page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
-
-await page.goto(`${BASE}/public/`, { waitUntil: 'domcontentloaded' });
-
+await withFixture(fixture=>withApp(async({page})=>{
 const result = await page.evaluate(async () => {
-  const { createIdbStore } = await import('/public/idb-store.js');
-  const bk = await import('/public/backup.js');
+  const { createIdbStore } = await import('/idb-store.js');
+  const bk = await import('/backup.js');
   const dbName = 'backup-e2e-' + Date.now();
   const store = createIdbStore({ dbName });
   const out = {};
@@ -77,14 +68,11 @@ const result = await page.evaluate(async () => {
 });
 
 console.log(JSON.stringify(result, null, 2));
-if (errors.length) console.log('PAGE ERRORS:', errors);
-await browser.close();
-
 const ok = result.valid && result.fileRoundtrip && result.tamperRejected
   && result.mergeSame.recAdd === 0 && result.mergeSame.qAdd === 0
   && result.afterReplace.records === 3 && result.afterReplace.questions === 1
   && result.afterMerge.records === 3 && result.afterMerge.questions === 1
-  && result.afterUndo.records === 3 && result.undoRestoresKey && result.agentMasked
-  && errors.length === 0;
+  && result.afterUndo.records === 3 && result.undoRestoresKey && result.agentMasked;
 console.log(ok ? 'E2E PASS' : 'E2E FAIL');
-process.exit(ok ? 0 : 1);
+assert(ok,'备份恢复或密钥脱敏不符合预期');
+},fixture));

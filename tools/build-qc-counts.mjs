@@ -8,6 +8,8 @@
  *
  * 用法：node tools/build-qc-counts.mjs [--db app-assets/tiku_app.db]
  */
+import {buildChapterIndex} from '../public/lib/chapter-index.js';
+import {buildCatalog, CATALOG_SCHEMA, unpack} from '../public/lib/catalog.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,124 +23,26 @@ const arg = (k, d) => {
 const dbPath = path.resolve(ROOT, arg('db', 'app-assets/tiku_app.db'));
 const out = path.resolve(ROOT, arg('out', 'public/next/qc-counts.json'));
 
-const NOW = new Date().getFullYear();
-const YEAR_FROM = NOW - 18;
-const YEAR_TO = NOW + 1;
-const YEAR_OF = "CAST(substr(p.name, MAX(1, instr(p.name, '20')), 4) AS INTEGER)";
-
 const db = new DatabaseSync(dbPath, { readOnly: true });
-// 考点来源：老表 + 我们自己补的扩展表（与 local-queries.js 的 KP_SOURCE 一致）
-const hasExt = !!db
-  .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='question_keypoints_ext'")
-  .get();
-const KP_SOURCE = hasExt
-  ? 'SELECT questionId, kpName FROM question_keypoints UNION SELECT questionId, kpName FROM question_keypoints_ext'
-  : 'SELECT questionId, kpName FROM question_keypoints';
-const subjects = db
-  .prepare('SELECT DISTINCT subjectName FROM papers ORDER BY subjectName')
-  .all()
-  .map((r) => r.subjectName);
-
-const out_data = { builtAt: new Date().toISOString(), db: path.basename(dbPath), subjects: {} };
-for (const subject of subjects) {
-  const idx = {};
-  const group = {};
-  try {
-    for (const r of db
-      .prepare(
-        `SELECT qc.category, qc.sub, COUNT(DISTINCT qc.question_id) c FROM question_categories qc
-         JOIN questions q ON q.questionId = qc.question_id
-         JOIN papers p ON p.id = q.paperId AND ${YEAR_OF} BETWEEN ${YEAR_FROM} AND ${YEAR_TO}
-         WHERE qc.subject = ? GROUP BY qc.category, qc.sub`
-      )
-      .all(subject)) {
-      idx[`${r.category}|${r.sub || ''}`] = Number(r.c) || 0;
-    }
-    for (const r of db
-      .prepare(
-        `SELECT qc.category, COUNT(DISTINCT qc.question_id) c FROM question_categories qc
-         JOIN questions q ON q.questionId = qc.question_id
-         JOIN papers p ON p.id = q.paperId AND ${YEAR_OF} BETWEEN ${YEAR_FROM} AND ${YEAR_TO}
-         WHERE qc.subject = ? GROUP BY qc.category`
-      )
-      .all(subject)) {
-      group[r.category] = Number(r.c) || 0;
-    }
-  } catch (e) {
-    console.error(`  ! ${subject}: ${e.message}`);
-    continue;
-  }
-  // 公基口径：不套年份过滤（公基卷跨 2015-2024，套年份会少一截）
-  if (subject === '事业编·公基') {
-    const gj = {};
-    for (const r of db
-      .prepare(
-        `SELECT qc.category, COUNT(DISTINCT qc.question_id) c FROM question_categories qc
-         WHERE qc.subject = ? GROUP BY qc.category`
-      )
-      .all(subject)) {
-      gj[r.category] = Number(r.c) || 0;
-    }
-    out_data.subjects[subject] = { group: gj, idx: {}, gongji: true };
-  } else {
-    out_data.subjects[subject] = { group, idx };
-  }
-  // 考点题量（same 口径 as local-queries.keypoints()：COUNT(DISTINCT) ≥ 8）
-  // 三表 join 在手机上一次 10s，所以也预计算；写成 [name, questions, group] 紧凑数组省体积。
-  // 第三段 group 是该考点题目的多数所属一级模块 —— 按考点练要按模块分组显示，
-  // 用「考点名去查章节树」会把言语考点挂到常识判断下面（历史错标），所以直接用题目的 category 投票。
-  try {
-    const rows = db
-      .prepare(
-        `SELECT kp.kpName AS name, qc.category AS grp, COUNT(DISTINCT kp.questionId) AS c
-         FROM (${KP_SOURCE}) kp
-         JOIN questions q ON q.questionId = kp.questionId
-         JOIN papers p ON p.id = q.paperId
-         JOIN question_categories qc ON qc.question_id = kp.questionId AND qc.subject = p.subjectName
-         WHERE p.subjectName = ?
-         GROUP BY kp.kpName, qc.category`
-      )
-      .all(subject);
-    const agg = new Map();
-    for (const r of rows) {
-      const cur = agg.get(r.name) || { total: 0, byGrp: new Map() };
-      cur.total += Number(r.c) || 0;
-      cur.byGrp.set(r.grp, (cur.byGrp.get(r.grp) || 0) + (Number(r.c) || 0));
-      agg.set(r.name, cur);
-    }
-    // 题量口径要跟 keypoints() 完全一致（DISTINCT questionId），投票那段是粗口径，只用来定组
-    const exact = new Map(
-      db
-        .prepare(
-          `SELECT kp.kpName AS name, COUNT(DISTINCT kp.questionId) AS questions
-           FROM (${KP_SOURCE}) kp
-           JOIN questions q ON q.questionId = kp.questionId
-           JOIN papers p ON p.id = q.paperId
-           WHERE p.subjectName = ?
-           GROUP BY kp.kpName
-           HAVING questions >= 8
-           ORDER BY questions DESC`
-        )
-        .all(subject)
-        .map((r) => [r.name, Number(r.questions) || 0])
-    );
-    out_data.subjects[subject].kps = [...exact.entries()].map(([name, questions]) => {
-      const a = agg.get(name);
-      let grp = '';
-      if (a) {
-        let best = -1;
-        for (const [g, c] of a.byGrp) if (c > best) { best = c; grp = g; }
-      }
-      return [name, questions, grp];
-    });
-  } catch (e) {
-    out_data.subjects[subject].kps = [];
-  }
-  const n = Object.keys(out_data.subjects[subject].group).length;
-  const nk = out_data.subjects[subject].kps.length;
-  console.log(`  ${subject}: ${n} 个分类 / ${nk} 个考点`);
+db.exec('PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;');
+const version=fs.readFileSync(path.resolve(ROOT,arg('version',path.join(path.dirname(dbPath),'db-version.txt'))),'utf8').trim().split(/\s+/)[0];
+if(!version) throw Error('题库版本为空');
+const reader={get:(s,...p)=>db.prepare(s).get(...p),all:(s,...p)=>db.prepare(s).all(...p)};
+const figureFile=path.join(ROOT,'public/next/image-index.json');
+const figures=fs.existsSync(figureFile)?JSON.parse(fs.readFileSync(figureFile)):null;
+const blocked=figures?.version===version?figures.blocked||[]:[];
+reader.blockedIds=new Set(blocked);
+const catalog=buildCatalog(reader);
+const out_data={schema:CATALOG_SCHEMA,version,blocked,db:path.basename(dbPath),catalog,subjects:{}};
+for(const [subject,counts] of Object.entries(catalog.subjects)) {
+  const ids=new Set(unpack(catalog.available[subject]));
+  const index=buildChapterIndex(reader,reader,subject,ids,catalog.units[subject]);
+  const total=index.tree.reduce((sum,g)=>sum+g.subs.reduce((n,s)=>n+s.ids.length,0),0);
+  if(total!==counts.questions) throw Error('章节与目录不一致 '+subject);
+  out_data.subjects[subject]=index;
+  console.log(subject, counts,'考点',index.kps.length);
 }
-
+db.close();
 fs.mkdirSync(path.dirname(out), { recursive: true });
 fs.writeFileSync(out, JSON.stringify(out_data));
 const size = fs.statSync(out).size;

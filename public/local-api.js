@@ -16,6 +16,8 @@
  */
 
 import { createLocalApi, classifySource, SOURCE_GROUPS, sourceGroupName } from './lib/local-queries.js';
+import {alreadySaved,latestBy,prepareRecords,summary,visibleWrong,readEvents} from './lib/records.js';
+import {currentCounts,unpack} from './lib/catalog.js';
 import { createIdbStore } from './idb-store.js';
 
 // ---------- 展示工具 ----------
@@ -71,67 +73,56 @@ function buildLocalGroups(rows) {
  * @param {object} tiku 题库引擎（聚合申论/综应索引子项 done 时需查 question_categories）
  * @returns {{ doneBySubject: Map, chapterStats: Map, subStats: Map, catStats: Map }}
  */
-export function aggregateStats(records, tiku) {
-  const doneBySubject = new Map();
-  const chapterStats = new Map();
-  const subStats = new Map();
-  const catStats = new Map();
-  const seenCorrect = new Set();
-  for (const r of records) {
-    if (!r.subject) continue;
-    if (r.is_correct) {
-      const k = `${r.subject}|${r.question_id}`;
-      if (!seenCorrect.has(k)) { seenCorrect.add(k); doneBySubject.set(r.subject, (doneBySubject.get(r.subject) || 0) + 1); }
+export function aggregateStats(records,tiku,stats={}) {
+  for (const key of ['doneIds','doneBySubject','chapterStats','subStats','catStats','last','available']) if (!stats[key]) stats[key] = new Map();
+  const child=(parent,k,create=()=>new Map())=>{
+    if(!parent.has(k))parent.set(k,create());
+    return parent.get(k);
+  };
+  const index=currentCounts()?.catalog;
+  const changes=new Map();
+  for(const r of latestBy(records,r=>r.subject+'|'+r.question_id)) {
+    if(!r.subject)continue;
+    const qid=Number(r.question_id);
+    const key=r.subject+'|'+r.question_id;
+    if(index?.available[r.subject] && !String(r.question_id).startsWith('custom-')) {
+      const allowed=child(stats.available,r.subject,()=>new Set(unpack(index.available[r.subject])));
+      if(!allowed.has(qid))continue;
     }
-    if (r.chapter) {
-      if (!chapterStats.has(r.subject)) chapterStats.set(r.subject, new Map());
-      const cs = chapterStats.get(r.subject);
-      const cur = cs.get(r.chapter) || { c: 0, ok: 0 };
-      cur.c += 1;
-      if (r.is_correct) cur.ok += 1;
-      cs.set(r.chapter, cur);
+    const prev=stats.last.get(key);
+    const d={n:prev?0:1,ok:r.is_correct-(prev?.is_correct||0),subject:r.subject};
+    stats.last.set(key,{chapter:r.chapter,is_correct:r.is_correct});
+    const ids=child(stats.doneIds,r.subject,()=>new Set());
+    ids.add(Number.isFinite(qid)?qid:r.question_id);
+    stats.doneBySubject.set(r.subject,ids.size);
+    const byChapter=child(stats.chapterStats,r.subject);
+    if(prev?.chapter && prev.chapter!==r.chapter){
+      const old=byChapter.get(prev.chapter);
+      if(old){old.c--;old.ok-=prev.is_correct;if(!old.c)byChapter.delete(prev.chapter);}
+    }
+    if(r.chapter) {
+      const cur=child(byChapter,r.chapter,()=>({c:0,ok:0}));
+      if(prev?.chapter===r.chapter) cur.ok+=d.ok;
+      else {cur.c++;cur.ok+=r.is_correct;}
+    }
+    if(Number.isFinite(qid)&&(d.n||d.ok)) child(changes,qid).set(r.subject,d);
+  }
+  if(!tiku)return stats;
+  const ids=[...changes.keys()];
+  for(let i=0;i<ids.length;i+=400) {
+    const part=ids.slice(i,i+400);
+    const rows=tiku.all('SELECT DISTINCT question_id,subject,category,sub FROM question_categories WHERE question_id IN ('+part.map(()=>'?').join(',')+')',...part);
+    for(const qc of rows) {
+      const d=changes.get(+qc.question_id)?.get(qc.subject);
+      if(!d) continue;
+      const key=qc.category+'|'+(qc.sub||'');
+      const sub=child(stats.subStats,qc.subject);
+      sub.set(key,(sub.get(key)||0)+d.n);
+      const cur=child(child(stats.catStats,qc.subject),key,()=>({c:0,ok:0}));
+      cur.c+=d.n;cur.ok+=d.ok;
     }
   }
-  // 索引子项统计（question_categories 一次批量查询，同时喂两个口径）：
-  //   subStats —— 答对记录数（申论/综应树 done；原口径：按题去重）
-  //   catStats —— 全部记录数/答对数 {c, ok}（行测/职测树 done，与 chapterStats 同口径）
-  if (tiku && records.length) {
-    const correctIds = records.filter((r) => r.is_correct && r.question_id != null).map((r) => r.question_id);
-    const subjOf = new Map(records.filter((r) => r.is_correct).map((r) => [r.question_id, r.subject]));
-    const recsById = new Map();
-    for (const r of records) {
-      if (r.question_id == null || !r.subject) continue;
-      if (!recsById.has(r.question_id)) recsById.set(r.question_id, []);
-      recsById.get(r.question_id).push(r);
-    }
-    const ids = [...new Set([...correctIds, ...recsById.keys()])];
-    for (let i = 0; i < ids.length; i += 500) {
-      const chunk = ids.slice(i, i + 500);
-      const rows = tiku.all(
-        `SELECT question_id, subject, category, sub FROM question_categories WHERE question_id IN (${chunk.map(() => '?').join(',')})`,
-        ...chunk
-      );
-      for (const qc of rows) {
-        if (subjOf.has(qc.question_id)) {
-          const subject = subjOf.get(qc.question_id);
-          if (!subject) continue;
-          if (!subStats.has(subject)) subStats.set(subject, new Map());
-          const m = subStats.get(subject);
-          m.set(`${qc.category}|${qc.sub}`, (m.get(`${qc.category}|${qc.sub}`) || 0) + 1);
-        }
-        for (const rec of recsById.get(qc.question_id) || []) {
-          if (!catStats.has(rec.subject)) catStats.set(rec.subject, new Map());
-          const m = catStats.get(rec.subject);
-          const key = `${qc.category}|${qc.sub}`;
-          const cur = m.get(key) || { c: 0, ok: 0 };
-          cur.c += 1;
-          if (rec.is_correct === 1) cur.ok += 1;
-          m.set(key, cur);
-        }
-      }
-    }
-  }
-  return { doneBySubject, chapterStats, subStats, catStats };
+  return stats;
 }
 
 // ---------- 记录层（存储适配器接口） ----------
@@ -159,8 +150,26 @@ function keypointMapOf(tiku, ids) {
   return out;
 }
 
-export function createRecordsApi(store, tiku, onChanged) {
+export function createRecordsApi(store,tiku,onChanged) {
+  async function addRecords(batch) {
+    const rows=prepareRecords(tiku,batch);
+    let added;
+    if(store.appendRecords) added=await store.appendRecords(rows);
+    else {
+      // 兼容内存测试和旧适配器。生产 IndexedDB 走上方事务路径。
+      const old=await readEvents(store);
+      added=[];
+      for(const row of rows) if(!alreadySaved(row,old.concat(added))) added.push({...row,event_order:old.length+added.length+1});
+      if(added.length && store.putMany) await store.putMany('records',added);
+      else for(const row of added) await store.put('records',row);
+    }
+    if (onChanged && added.length) await onChanged(added);
+    return {ok:true,added:added.length,duplicates:rows.length-added.length,
+      ...(rows.length===1?{id:added[0]?.id??null,removedFromWrong:rows[0].is_correct===1 && rows[0].fix_days===1}:{})};
+  }
   return {
+    addRecords,
+    async addRecord(row) { return addRecords([row]); },
     /** 收藏列表（与 /api/favorites GET 同构：{list,total,offset,limit,hasMore}；group/sub 按来源归档过滤） */
     async favorites({ limit = 50, offset = 0, group, sub } = {}) {
       let rows = await store.getAll('favorites');
@@ -270,54 +279,13 @@ export function createRecordsApi(store, tiku, onChanged) {
       const rows = await store.getAll('notes');
       return new Set(rows.map((r) => String(r.question_id)));
     },
-    /** 提交做题记录（与 /api/records POST 同构；同卷同题同日去重，重复则更新；写入即按题目真实来源归档） */
-    async addRecord({ questionId, subject, chapter, type, selected, correct, costMs, diff, paperId, autoDrop }) {
-      if (questionId == null) throw new Error('缺少 questionId');
-      const now = Date.now();
-      // 按本地时区（中国 UTC+8）取当天零点：UTC 零点会在上午 8 点前把记录归到前一天，
-      // 导致“每天去重”失效与每日统计错位。
-      const d = new Date(now);
-      const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-      // 同日去重只针对非错题记录（正确/主观题记录）；错题记录不参与去重——错题保护：
-      // 当天做对不覆盖错题记录（需累计 3 个日期做对才自动移除），做错记录始终保留
-      const existing = (await store.getAll('records')).filter(
-        (r) => r.question_id === questionId && r.paper_id === (paperId ?? null) && r.created_at >= dayStart && r.is_correct !== 0
-      );
-      // 主观题（申论/综应，correct=null）is_correct 存 NULL（与 server 同构）：不计入错题本
-      const cls = classifyLocal(store, tiku, questionId);
-      const row = { question_id: questionId, paper_id: paperId ?? cls.paperId ?? null, subject: subject || '', chapter: chapter || '', question_type: type ?? null, selected: selected ?? null, is_correct: correct == null ? null : (correct ? 1 : 0), cost_ms: costMs ?? null, difficulty: diff ?? null, group_key: cls.groupKey, sub_key: cls.subKey, created_at: now };
-      if (existing.length) await store.deleteBy('records', 'id', existing[0].id);
-      await store.put('records', row);
-      // 订正正确即移出错题本（默认开，跟粉笔「订正正确自动移除错题」一致）：
-      // 这次做对就把该题的历史错题记录删掉，错题本不会一直躺着已订正的题。
-      // 关掉开关后走老规则：累计 3 个不同日期做对才移除，防「蒙对一次」。
-      if (correct === true) {
-        const all = await store.getAll('records');
-        let drop = autoDrop !== false;
-        if (!drop) {
-          const okDays = new Set(
-            all.filter((r) => r.question_id === questionId && r.is_correct === 1)
-              .map((r) => new Date(r.created_at).toDateString())
-          );
-          drop = okDays.size >= 3;
-        }
-        if (drop) {
-          for (const r of all) {
-            if (r.question_id === questionId && r.is_correct === 0) await store.deleteBy('records', 'id', r.id);
-          }
-        }
-      }
-      // 提交后刷新统计快照，使首页/章节完成度立即反映本次作答（无需重启 App）
-      if (onChanged) await onChanged();
-      return { ok: true };
-    },
     /**
      * 学情分析用的聚合数据（喂给 AI 用，不含任何题目正文）。
      * 与前端约定：返回 { overall, modules, chapters, difficulty, types, behavior, errors }，
      * meta（考试日期/目标分）由前端补。
      */
     async studyPayload({ days = 21, subject } = {}) {
-      const all = await store.getAll('records');
+      const all = await readEvents(store);
       const base = subject ? all.filter((r) => r.subject === subject) : all;
       const now = Date.now();
       const winStart = now - Number(days) * 86400000;
@@ -392,7 +360,7 @@ export function createRecordsApi(store, tiku, onChanged) {
         .map((x) => ({ 章节: x.name, 做: x.n, 正确率: pct(x.ok, x.n), 中位用时秒: Math.round(median(x.secs.filter((s) => s > 0)) / 1000) }))
         .sort((a, b) => a.正确率 - b.正确率);
 
-      const TYPE_NAME = { 1: '单选', 2: '多选', 3: '判断', 5: '不定项' };
+      const TYPE_NAME = { 1: '单选', 2: '多选', 3: '不定项', 5: '判断' };
       const types = agg((r) => TYPE_NAME[r.question_type] || '其他')
         .map((x) => ({ 题型: x.name, 做: x.n, 正确率: pct(x.ok, x.n) }))
         .sort((a, b) => b.做 - a.做);
@@ -440,7 +408,7 @@ export function createRecordsApi(store, tiku, onChanged) {
     },
     /** 周报（近 7 天 vs 前 7 天）：/api/records/weekly */
     async weekly() {
-      const rows = await store.getAll('records');
+      const rows = await readEvents(store);
       const DAY = 86400000;
       const now = Date.now();
       const startCur = now - 7 * DAY;
@@ -479,30 +447,15 @@ export function createRecordsApi(store, tiku, onChanged) {
       return { cur: bucket(cur), prev: bucket(prev), daily, modules, best, worst, bestDay };
     },
     /** 统计（与 /api/records/stats 同构，聚合本地记录） */
-    async stats() {      const records = await store.getAll('records');
-      const agg = aggregateStats(records, tiku);
-      const total = records.length;
-      const done = new Set(records.filter((r) => r.is_correct).map((r) => `${r.subject}|${r.question_id}`)).size;
-      // 错题 = 严格答错（is_correct=0）；主观题（申论/综应 is_correct=null）不计入错题
-      const wrong = records.filter((r) => r.is_correct === 0).length;
-      return { total, done, wrong };
+    async stats() {
+      const rows=await readEvents(store);
+      const done=latestBy(rows,r=>r.subject+'|'+r.question_id).length;
+      return {...summary(rows),done};
     },
     /** 错题本（与 /api/records/wrong 同构：答错题去重 + 分页；只收 is_correct=0 的题；group/sub 按来源归档过滤）
      *  keepFixed=true 时不排除「已订正」的题（练习偏好里关掉自动移出时用） */
     async wrong({ limit = 50, offset = 0, group, sub, chapter, keepFixed } = {}) {
-      const all = await store.getAll('records');
-      // 每题只认最近一次作答：最近一次做对 = 已订正，默认移出错题本。
-      // 老记录里可能还留着这次之前的历史错题行，所以这里不能只看 is_correct===0。
-      const latest = new Map();
-      for (const r of all) {
-        const id = r.question_id;
-        const prev = latest.get(id);
-        if (!prev || (r.created_at || 0) >= (prev.created_at || 0)) latest.set(id, r);
-      }
-      let rows = keepFixed
-        ? all.filter((r) => r.is_correct === 0)
-        : [...latest.values()].filter((r) => r.is_correct === 0);
-      // 主观题（申论/综应 is_correct=null）不计入错题本；按来源归档过滤（group='' 表示未分类，undefined=全部）
+      let rows=visibleWrong(await readEvents(store),keepFixed);
       if (group !== undefined) rows = rows.filter((r) => (r.group_key || '') === group);
       if (sub) rows = rows.filter((r) => (r.sub_key || '') === sub);
       if (chapter) rows = rows.filter((r) => (r.chapter || '') === chapter);
@@ -512,8 +465,22 @@ export function createRecordsApi(store, tiku, onChanged) {
       const total = uniq.length;
       const page = uniq.slice(offset, offset + limit);
       // 自定义题内容从 IndexedDB 取（custom- 前缀）
-      const customRows = (await store.getAll('custom_questions')).filter((x) => x.prompt);
-      const customOf = new Map(customRows.map((x) => [Number(x.id), x]));
+      const customRows=page.some(r=>String(r.question_id).startsWith('custom-'))?await store.getAll('custom_questions'):[];
+      const customOf=new Map(customRows.map(x=>[Number(x.id),x]));
+      const ids=page.map(r=>Number(r.question_id)).filter(Number.isFinite);
+      const byQuestion=new Map();
+      if(ids.length) {
+        const bad=tiku.all('PRAGMA table_info(questions)').some(c=>c.name==='q_bad')?'q_bad':'0 AS q_bad';
+        for(let i=0;i<ids.length;i+=200) {
+          const part=ids.slice(i,i+200);
+          const sql='SELECT questionId,paperId,substr(content,1,80) content,length(contentHtml)>0 AS contentHtml,type,answer,answerIndex,'+bad+
+            ' FROM questions WHERE questionId IN ('+part.map(()=>'?').join(',')+') ORDER BY id';
+          for(const q of tiku.all(sql,...part)) {
+            if(!byQuestion.has(+q.questionId))byQuestion.set(+q.questionId,[]);
+            byQuestion.get(+q.questionId).push(q);
+          }
+        }
+      }
       const list = [];
       for (const r of page) {
         let q = null;
@@ -522,13 +489,18 @@ export function createRecordsApi(store, tiku, onChanged) {
           const cr = customOf.get(Number(String(r.question_id).replace(/^custom-/, '')));
           if (cr) q = { content: cr.prompt + ((cr.images || []).length ? ' [图]' : ''), type: 'custom' };
         } else {
-          q = tiku.get('SELECT content, contentHtml, type, answer, answerIndex FROM questions WHERE questionId = ? LIMIT 1', r.question_id);
+          const options=byQuestion.get(+r.question_id)||[];
+          q=+r.paper_id ? options.find(x=>x.paperId===+r.paper_id) : options[0];
+          if(q && tiku.resolveRow && [2,3].includes(q.type) && !String(q.answer||'').trim())
+            q=tiku.resolveRow(tiku.get('SELECT * FROM questions WHERE questionId=? AND paperId+0=CAST(? AS INTEGER) LIMIT 1',q.questionId,q.paperId));
         }
+        const blocked=!!Number(q?.q_bad)||!!tiku.blockedIds?.has(+r.question_id);
         list.push({
-          id: r.question_id,
+          id: r.id,
+          paperId:r.paper_id??null,blocked,
           questionId: r.question_id,   // 与 server /api/records/wrong 同构（app.js 点开用此字段）
           content: q?.content ? q.content.slice(0, 60) : (q?.contentHtml ? '（图片题）' : ''),
-          available: !!q,              // 题库中已不存在的题（历史遗留）标记为不可重做
+          available: !!q && !blocked,
           answer: q?.answer != null ? String(q.answer) : '',            // 题库正确答案（不是用户选的）
           answerIndex: Number.isFinite(q?.answerIndex) ? q.answerIndex : -1,
           myAnswer: Array.isArray(r.selected) ? r.selected.slice().sort((a, b) => a - b).join(',') : '',
@@ -541,32 +513,23 @@ export function createRecordsApi(store, tiku, onChanged) {
       }
       return { list, total, offset, limit, hasMore: offset + list.length < total };
     },
-    /**
-     * 清理「指向已不存在题目」的作答记录。
-     * 题库每次更新都会删掉一批做不了的题（选项图丢失、材料缺失等），
-     * 但作答记录只认 questionId —— 那些题被删后，错题本里就成了永远点不开的僵尸，
-     * 每次复习都要撞一次 404、还得手动清数据。这里按 400 一批核对存在性，删掉僵尸行。
-     */
-    async pruneStale() {
-      const all = await store.getAll('records');
-      const ids = [...new Set(all.map((r) => r.question_id).filter((x) => x != null))];
-      if (!ids.length) return { checked: 0, removed: 0 };
-      const alive = new Set();
-      for (let i = 0; i < ids.length; i += 400) {
-        const batch = ids.slice(i, i + 400);
-        const rows = tiku.all(
-          'SELECT questionId FROM questions WHERE questionId IN (' + batch.map(() => '?').join(',') + ')',
-          ...batch
-        );
-        for (const r of rows) alive.add(String(r.questionId));
-      }
-      const dead = all.filter((r) => !String(r.question_id).startsWith('custom-') && !alive.has(String(r.question_id)));
-      for (const r of dead) await store.deleteBy('records', 'id', r.id);
-      return { checked: ids.length, removed: dead.length };
+    // 兼容旧入口。下架题保留原始记录，wrong() 查询时标记不可复练。
+    async pruneStale() { return {checked:0,removed:0}; },
+    async archiveWrong(body={}) {
+      const rows=await readEvents(store);
+      const match=rows.find(r=>String(r.id)===String(body.id));
+      const changed=rows.filter(r=>r.is_correct===0 && !r.archived &&
+        (body.id==null || match && String(r.question_id)===String(match.question_id)) &&
+        (body.questionId==null || String(r.question_id)===String(body.questionId)) &&
+        (body.group==null || body.group===(r.group_key||'')) && (!body.subject || body.subject===r.subject))
+        .map(r=>({...r,archived:1}));
+      if(store.putMany)await store.putMany('records',changed);
+      else for(const r of changed)await store.put('records',r);
+      return {ok:true,archived:changed.length};
     },
     /** 最近记录（与 /api/records/recent 同构） */
     async recent({ limit = 20 } = {}) {
-      const rows = (await store.getAll('records')).sort((a, b) => (b.created_at || 0) - (a.created_at || 0)).slice(0, limit);
+      const rows = (await readEvents(store)).slice().sort((a, b) => (b.created_at || 0) - (a.created_at || 0)).slice(0, limit);
       const list = [];
       for (const r of rows) {
         const q = tiku.get('SELECT content, contentHtml, type, answer, answerIndex FROM questions WHERE questionId = ? LIMIT 1', r.question_id);
@@ -585,16 +548,10 @@ export function createRecordsApi(store, tiku, onChanged) {
     },
     /** 来源分组总览（与 /api/records/wrong/groups、/api/favorites/groups、/api/notes/groups 同构）：
      *  target='wrong'|'favorites'|'notes' → [{key,name,count,subs:[...]}] */
-    async groups(target) {
+    async groups(target,keepFixed) {
       let rows;
       if (target === 'wrong') {
-        const all = await store.getAll('records');
-        const latest = new Map();
-        for (const r of all) {
-          const prev = latest.get(r.question_id);
-          if (!prev || (r.created_at || 0) >= (prev.created_at || 0)) latest.set(r.question_id, r);
-        }
-        rows = [...latest.values()].filter((r) => r.is_correct === 0);
+        rows=visibleWrong(await readEvents(store),keepFixed);
       } else {
         rows = await store.getAll(target);
       }
@@ -606,7 +563,7 @@ export function createRecordsApi(store, tiku, onChanged) {
     },
     /** 每个考点 / 每个二级题型「做过多少道不同的题」（题库树三级行的 已完成/总数 用） */
     async kpDone({ subject } = {}) {
-      const recs = await store.getAll('records');
+      const recs = await readEvents(store);
       const ids = [...new Set(recs.filter((r) => !subject || r.subject === subject).map((r) => Number(r.question_id)).filter(Number.isFinite))];
       const kp = {};
       const sub = {};
@@ -638,7 +595,7 @@ export function createRecordsApi(store, tiku, onChanged) {
       if (!list.length) return { q, kp };
       const kpMap = keypointMapOf(tiku, list);
       const wantKp = new Set(Object.values(kpMap));
-      const recs = await store.getAll('records');
+      const recs = await readEvents(store);
       const byQ = new Map();
       for (const r of recs) {
         const id = Number(r.question_id);
@@ -708,11 +665,11 @@ export function createRecordsApi(store, tiku, onChanged) {
      * - essays：倒序列表（回看用）
      * - essayStats：分数趋势 + 平均/首末/最高，全是「拿到满分百分比」口径
      */
-    async saveEssay({ questionId, subject = '', chapter = '', answer = '', content = '', score = '', fullScore = null } = {}) {
+    async saveEssay({ questionId, paperId = null, subject = '', chapter = '', answer = '', content = '', score = '', fullScore = null } = {}) {
       if (!String(content || '').trim()) throw new Error('缺少批改内容');
       const ai = parseScore(score, fullScore);
       await store.put('essays', {
-        question_id: String(questionId || ''),
+        question_id: String(questionId || ''), paper_id: paperId,
         subject, chapter,
         answer: String(answer || ''),
         content: String(content || ''),
@@ -733,11 +690,12 @@ export function createRecordsApi(store, tiku, onChanged) {
         list: page.map((r) => ({
           id: r.id,
           questionId: r.question_id,
+          paperId: r.paper_id ?? null,
           subject: r.subject || '',
           chapter: r.chapter || '',
           score: r.score || '',
           fullScore: r.full_score ?? null,
-          answer: String(r.answer || '').slice(0, 400),
+          answer: String(r.answer || ''),
           content: String(r.content || ''),
           pct: r.full ? Math.round((Number(r.got) / Number(r.full)) * 100) : null,
           time: fmtDT(r.created_at),
@@ -781,8 +739,20 @@ export function createImagesApi(images) {
     /** 公式图：按 latex key 取 blob（未命中返回 null） */
     formula(key) {
       if (!key) return null;
-      const r = images.get('SELECT mime, blob FROM images WHERE key = ?', key);
-      return r ? { mime: r.mime, blob: r.blob } : null;
+      // Android 的 CursorWindow 装不下完整的大图。第一段兼顾常见小图，后续分片按字节拼回。
+      const chunk=512*1024;
+      const sql='SELECT mime, length(blob) AS size, substr(blob, ?, ?) AS blob FROM images WHERE key = ?';
+      const r=images.get(sql,1,chunk,key);
+      if(!r)return null;
+      if(!Number.isSafeInteger(r.size)||r.size<1||r.size>32*1024*1024)throw Error('题图大小无效');
+      if(r.blob?.length===r.size)return {mime:r.mime,blob:r.blob};
+      const blob=new Uint8Array(r.size);
+      for(let at=0;at<r.size;at+=chunk) {
+        const part=at===0?r:images.get(sql,at+1,chunk,key);
+        if(part?.size!==r.size || part.mime!==r.mime || part.blob?.length!==Math.min(chunk,r.size-at))throw Error('题图读取不完整');
+        blob.set(part.blob,at);
+      }
+      return {mime:r.mime,blob};
     },
     /** 题目内图片 URL 改写：contentHtml 中的 formulas URL → /formula/<key>（同源相对路径，SW 可拦截；Capacitor/浏览器通用） */
     rewriteHtml(html) {
@@ -804,17 +774,12 @@ export function createImagesApi(images) {
 export async function initLocalApi(opts) {
   const { tiku, practice = tiku, images = null, store } = opts;
   if (!tiku || !store) throw new Error('initLocalApi 需要 tiku 与 store 适配器');
-  const records = await store.getAll('records');
+  const records = await readEvents(store);
   const stats = aggregateStats(records, tiku);
-  // 统计快照刷新：答题记录提交后调用（见 records.addRecord 的 onChanged 回调），
-  // 原地替换 stats 的三个 Map 属性——local-queries 每次查询都动态读取，无需重启 App 即可刷新完成度。
-  async function refreshStats() {
-    const fresh = aggregateStats(await store.getAll('records'), tiku);
-    stats.doneBySubject = fresh.doneBySubject;
-    stats.chapterStats = fresh.chapterStats;
-    stats.subStats = fresh.subStats;
-    stats.catStats = fresh.catStats;
-    return stats;
+  // 统计是可重建的派生数据。提交成功后只合入新事件，避免把刷新失败误报为作答失败。
+  async function refreshStats(added) {
+    try { aggregateStats(added,tiku,stats); }
+    catch(error){ console.warn('进度刷新失败，重启时将从已保存的作答重新生成',error.message); }
   }
   const query = createLocalApi(tiku, practice, stats);
   const recordsApi = createRecordsApi(store, tiku, refreshStats);
@@ -829,5 +794,9 @@ export async function initLocalApi(opts) {
  */
 export async function initLocalApiBrowser(opts = {}) {
   const store = opts.store || createIdbStore(opts.storeOpts || {});
+  if (store.journalRead) {
+    const { recoverInterruptedImport } = await import('./backup.js');
+    await recoverInterruptedImport(store);
+  }
   return initLocalApi({ ...opts, store });
 }

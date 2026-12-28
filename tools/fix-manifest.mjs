@@ -10,9 +10,11 @@
  *    排在前面等于每次白等一次超时，甚至把 177 字节的错误页当分块。
  *    顺序固定 gh-proxy > github > jsdelivr。
  *
- * 用法：node tools/fix-manifest.mjs [--manifest <路径>]
+ * 用法 node tools/fix-manifest.mjs [--manifest <路径>] [--apply]。只处理指定清单，不跨目录覆盖。
  */
 import fs from 'node:fs';
+import { validateManifest,compareVersion } from './lib/release-manifest.mjs';
+import {atomicText,readManifest} from './lib/release-files.mjs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
@@ -29,15 +31,16 @@ const arg = (name, dflt) => {
 };
 
 const manifestPath = arg('manifest', path.join(DIST, 'manifest.json'));
-const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+const previous=fs.readFileSync(manifestPath,'utf8');
+const m=JSON.parse(previous);
 
-const bin = (name) => path.join(DIST, name);
+const bin = (name) => path.join(path.dirname(manifestPath),path.basename(name));
 const sha256 = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 const KIND_ORDER = { 'gh-proxy': 0, github: 1, jsdelivr: 2 };
 function sortSources(node) {
   if (!node || !Array.isArray(node.sources)) return node;
-  node.sources.sort((a, b) => (KIND_ORDER[a.kind] ?? 9) - (KIND_ORDER[b.kind] ?? 9));
+  node.sources.sort((a, b) => (KIND_ORDER[a.kind||a.name] ?? 9) - (KIND_ORDER[b.kind||b.name] ?? 9));
   if (node.sources.length) node.url = node.sources[0].url;
   return node;
 }
@@ -60,9 +63,10 @@ for (const d of deltas) {
 }
 
 // 2) 所有下载节点统一排序
-for (const key of ['app', 'tiku', 'images']) {
+for (const key of ['app', 'images']) {
   if (m[key]) sortSources(m[key]);
 }
+sortSources(m.tiku?.full);
 for (const d of deltas) sortSources(d);
 
 // 3) 一致性自检
@@ -76,7 +80,11 @@ if (problems.length) {
   process.exit(1);
 }
 
-fs.writeFileSync(manifestPath, JSON.stringify(m, null, 2) + '\n', 'utf8');
-fs.mkdirSync(path.dirname(RELEASE), { recursive: true });
-fs.copyFileSync(manifestPath, RELEASE);
-console.log(`✓ ${manifestPath}\n✓ ${RELEASE}\n  app ${m.app.version} ${m.app.sha256.slice(0, 12)} / tiku ${m.tiku.dbVersion || m.tiku.version || '?'}`);
+validateManifest(m);
+const baseline=readManifest(RELEASE);
+if(compareVersion(m.tiku.dbVersion,baseline.tiku.dbVersion)<0 || m.app.versionCode<baseline.app.versionCode ||
+  (m.tiku.dbVersion===baseline.tiku.dbVersion && m.tiku.full.sha256!==baseline.tiku.full.sha256) ||
+  (m.app.versionCode===baseline.app.versionCode && m.app.sha256!==baseline.app.sha256))
+  throw Error('清单发生版本回退或与当前版本的摘要冲突');
+if(process.argv.includes('--apply'))atomicText(manifestPath,JSON.stringify(m,null,2)+'\n',previous);
+console.log('已校验',manifestPath,'App',m.app.version,'题库',m.tiku.dbVersion);

@@ -8,7 +8,9 @@
 
 | 下载 | 版本 | 体积 | 平台 |
 |---|---|---|---|
-| [Releases → v1.0](https://github.com/CHAOYUE116/shangan/releases/tag/v1.0) | **App 1.0.0 · 题库 0.5.60** | 511 MB | Android 8.0+ |
+| [历史正式包](https://github.com/CHAOYUE116/shangan/releases/tag/v1.0) | 1.0.1（301） · 题库 0.5.60 | 约 511 MiB | Android |
+
+> 当前工作区含尚未发布的修复。开发版本以 `package.json` 中的 `version` 和 `shangan.versionCode` 为准。发布清单对应已经提供下载的文件。新版安装需要 API 22 以上，使用练习页面需要 Chromium 80 以上的系统 WebView。
 
 更新记录 [CHANGELOG.md](CHANGELOG.md) · Android 壳 [shangan-app](https://github.com/CHAOYUE116/shangan-app) · 开发约定 [AGENTS.md](AGENTS.md)
 
@@ -38,20 +40,17 @@
 
 ## 题量
 
-唯一题 **200,109** 道，其中 **6,283 道（3.14%）判定为「做不了」已屏蔽**（资料分析缺材料、公式被吞、选项图没采到、平台打码等），下表是**可直接练的 193,826 道**：
+当前核对的静态题库为 `0.5.60-20261117-2140`。251,081 行题目包含 200,109 个题号。其中 6,283 个题号至少有一条被屏蔽的卷内记录，不能直接用总量减去这个数推算可练题数。
 
-| 科目 | 可用题 | 试卷 | 有解析 | 图文题 |
-| --- | ---: | ---: | ---: | ---: |
-| 事业编·职测 | 104,260 | 1,318 | 99% | — |
-| 公务员·行测 | 43,376 | 734 | 99% | — |
-| 事业编·公基 | 38,897 | 553 | 99% | — |
-| 公务员·申论 | 4,482 | 1,155 | 88% | — |
-| 事业编·综应 | 2,844 | 872 | 48% | — |
-| **合计** | **193,826** | **4,632** | **98.8%** | — |
+| 科目 | 全部可练 | 近十年真题 |
+|---|---:|---:|
+| 事业编·职测 | 103,810 | 83,960 |
+| 公务员·行测 | 42,583 | 24,721 |
+| 事业编·公基 | 38,671 | 31,112 |
+| 公务员·申论 | 4,482 | 2,538 |
+| 事业编·综应 | 2,802 | 2,464 |
 
-库里 25.1 万行（同一道题被多个省卷收录时会有多行），抽题按 `questionId` 去重，不会重复出现。被屏蔽的题会从练习、每日任务、模考、错题重练、考点练五条路径统一过滤——**屏蔽不等于删除**，补齐后把 `q_bad` 改回 0 就恢复，按题号也仍然能打开。
-
-体积：主库 929 MB（gzip 后 192.94 MB）+ 图片库 399 MB（117,487 张公式、图表与图形）。图片全部内联到本地库，离线状态下不会出现半张图。
+以上数字在各科范围内按题号去重。练习入口排除屏蔽题和缺少有效答案的客观题，申论和综应保留可以练习的主观题。默认范围为近十年真题。切换范围后，模块计数和出题使用同一批题号。超大集合分页浏览，不能直接作为一张限时卷打开。
 
 ---
 
@@ -102,40 +101,27 @@
 
 默认点选项立即判对错，答对约 1.2 秒后自动进下一题，答错停在解析页。这些都能在「我的 → 阅读与练习」里改，字号也在那里调。
 
-**更新题库**：我的 → 检查题库更新。有新题下增量（14–40 MB），跨版本太多或本地库损坏时退化成全量（160 MB），下载源走 gh-proxy 代理，国内直连。
+**更新题库**　从“我的”手动检查。只有匹配本机版本且能直达目标版本的增量包才可选。其他旧版使用完整包。实际下载大小以清单为准。
 
-**换手机**：我的 → 数据与备份 → 导出/导入。做题记录、错题本、设置全带过去，题库不用备份。
+**换机前**　在“我的 → 数据与备份”导出并确认可读取。历史作答、收藏、笔记、考试记录、批改记录、学习计划和自定义题目随所选分区迁移。密钥默认不导出。勾选迁移密钥时，整个文件必须设置至少 10 个字符的密码。备份遗失或密码遗忘时无法代为找回。
+
+**自动备份**　应用在前台检查七日周期，内容未变时跳过，答题或交卷中推迟到结束后再执行。只保留最近四份，回读通过后才标记成功。备份在应用私有目录内，不含密钥。换机、清除应用数据或卸载之前仍需手工把文件保存到应用之外。
+
+**纠错**　公开通道只在本人确认后发送界面列明的摘要。文字说明、建议答案和旧队列留在本机。私有接收端的配置和保存期限见 [反馈说明](tools/feedback-worker/README.md)。
 
 ---
 
 ## 怎么做的
 
-### 题库怎么塞进 511 MB
-
-929 MB 主库 + 399 MB 图片库，直接放进 APK 是 1.33 GB。几个处理：
-
-- **图片单独一个库**（`images.db`）：主库里只留图片 ID（`formulas?latex=<key>`），渲染时才去查，统一转无损 WebP
-- **APK 内的数据库压缩存储**：主库 gzip 后 192.94 MB、图片库 313.11 MB，首次启动解压落盘（约 1 分钟，只有一次）
-- **图片二次压缩**：>720px 或 >40KB 的统一转 JPEG q60、最长边压到 720（11.7 万张里压了一万多张）
-- **前端只查不改**：查询经 `NativeDbBridge` 直连 SQLite，不经过 JS 内存镜像，十几万行的分页与模糊搜索都在 50 ms 内
-
-### 更新为什么只有几十 MB
-
-```
-旧库 0.5.14 ──┐
-              ├─ diff ─→ 头行 {v:2, from, to, reset:[...]}
-新库 0.5.16 ──┘           之后逐行 {"t":"q","r":{...}} / {"t":"dq","id":123}
-              ↓
-        gzip → 14–40 MB（取决于跨了几个版本）
-```
-
-App 端边解压边逐行 `INSERT OR REPLACE`，每 2,000 行提交一次事务，中途失败不会把库写坏。
-
-有个不明显的坑：**哈希不能算在富文本字段上**。`contentHtml` / `analysisHtml` 是运行时副本，早期把它们算进 diff 哈希，导致大批行被判为「变更」，增量包膨胀到跟全量一样大。
+- `NativeDbBridge` 访问只读 SQLite。题库约 929 MiB，图片库约 399 MiB。图片库含 117,487 张图片，另有 1,787 份本地图形。大图以分段方式读取。
+- 题号可能在不同试卷有不同选项，作答和复盘同时使用题号与卷号。同一作答的重试按事件标识去重。错题状态独立于历史记录。
+- 导入时先校验引用并保存恢复信息。中断后的启动流程会核对日志。旧版备份仍可读，缺失的分区保留原数据。
+- 增量对比使用数据行主键 `id`，包含分类表和内容字段。出现结构变更、部分试卷副本删除或无法表达的辅助表变化时使用全量包。
+- 仅在完整性、数据行数与摘要核对成功后切换候选库。手动更新、后台下载及安装通知分开处理。
 
 ### 题目质量怎么保证
 
-每次采集完都过十一类规则（R1–R11），异常题写进 `q_bad` / `q_bad_reason`，出题侧四条路径统一过滤。
+历史数据检查按以下类别记录异常。出题侧统一使用 `q_bad` 和作答条件过滤，原始题目保留以便核对。
 
 | 闸门 | 抓什么 | 怎么修 |
 | --- | --- | --- |
@@ -172,48 +158,67 @@ App 端边解压边逐行 `INSERT OR REPLACE`，每 2,000 行提交一次事务�
 
 ## 开发
 
+### 源码和生成目录
+
+| 目录 | 作用 |
+|---|---|
+| `public/next/` | 当前页面、样式和实验功能的编辑入口 |
+| `public/lib/` | 判分、出题、目录、材料、会话、记录、图片、异步状态与备份规则 |
+| `public/local-api.js`、`public/local-handler.js` | 设备端离线请求和存储接入 |
+| `server.mjs`、`lib/` | 回环地址上的本机服务，与离线端共用核心规则 |
+| `release/manifest.json`、`release/politics.json` | 当前发布清单和时政源 |
+| `../webapp/`、`../app-shangan/android/app/src/main/assets/public/` | 同步生成的页面和静态资源 |
+
+历史页面仅保留兼容和回看用途。请勿在生成目录单独修复。网页复用脚本可在 `public/` 根目录维护，构建清单见 `tools/lib/asset-plan.mjs`。
+
+### 复核本地改动
+
+建议 Node.js 22.22.2，兼容 22.16 以上的 22.x 及 24 以上版本。浏览器测试使用 Edge，其他环境用 `SHANGAN_BROWSER` 指定 Chromium 可执行文件。首次准备依赖时在本仓库和 Android 壳各运行一次 `npm ci --ignore-scripts`。
+
+```powershell
+npm.cmd run test:ci
+npm.cmd run version:check
+node tools/sync-webapp.mjs --check
+npm.cmd run test:release
 ```
-kaogong-shuati/          前端 + 数据工程（本仓库）
-├── public/next/         前端源码（app.js / style.css / lab.js 引擎）
-├── public/lib/          本地查询层（local-queries.js / fenbi-tree.js）
-├── public/local-api.js  /api/* 的离线实现
-├── tools/               采集 / 体检 / 难度 / 打包 / 发版
-├── data/                导出给他人用的题库文本
-└── release/manifest.json 更新清单（App 从这里读）
 
-shangan-app/             Android 壳（另一个仓库）
-└── android/app/src/main/java/com/kaogong/app/
-    NativeDbBridge.java  SQLite 桥 · UpdateManager.java 更新管理
+- `test:ci` 使用合成数据，可单独检出核心仓库执行。`npm test` 根据本地快照是否齐备自动选择测试。`test:local` 要求有本地题库。`test:release` 进一步核对真实数据库摘要、完整资源、两个接口、Android 的前端镜像和浏览器图片解码。
+- Android 校验需要同级壳工程、JDK 17 和 SDK 34。工作流的可选壳任务从仓库变量 `SHANGAN_ANDROID_REPO` 和 `SHANGAN_ANDROID_SHA` 读取可访问的仓库及固定的 40 位提交号。单独检出核心仓库可运行 `node tools/sync-webapp.mjs --web-only --no-assets` 检查公共资源。已有同级 Android 工程时去掉 `--web-only`。`--no-assets` 跳过本机题图、技能包、数据库和报告，保留题图索引格式检查，不能用于完整打包。
+- 完整构建还需要本机备份中的 `public/next/app-assets/figures/`、`public/app-assets/skill-*.json` 和 `app-assets/`。请按同一题库版本恢复并核验摘要，不要把这些文件加入 Git。
+- `npm start` 在本机回环地址启动服务。需要访问口令时设置环境变量 `SHANGAN_LOCAL_PASSWORD`，用户名为 `shangan`。不要把口令写进仓库、脚本或 URL。
+
+### 打包
+
+修改页面后先运行 `npm run sync`，再运行 `npm run sync:check`。初次组装或更换原生插件后，还需在壳目录执行 `node node_modules/@capacitor/cli/bin/capacitor sync android`，再回到本仓库检查。普通网页改动不需要手工镜像删除。
+
+```powershell
+node tools/build-apk.mjs --variant prod --debug
+node tools/build-apk.mjs --variant lab --debug
+node tools/build-apk.mjs --variant prod --debug --verify-only
+node tools/release-source.mjs --debug --apk ../app-shangan/android/app/build/outputs/apk/prod/debug/app-prod-debug.apk
 ```
 
-```bash
-# 环境：JDK 17、Android SDK、Node 22+
-cd kaogong-shuati
-node tools/sync-webapp.mjs                 # public/next → webapp/（含 assets）
-node tools/write-db-version.mjs <题库版本>  # 写 app-assets/db-version.txt
-node tools/ci.mjs                          # 语法 + 结构 + 题库冒烟
+发布前先用 `node tools/bump-version.mjs <版本> <代码> --dry-run` 检查两仓库六个版本文件，确认后去掉预演选项。应用版本和题库版本分开。正式包需要正式签名，可设置 `SHANGAN_RELEASE_CERT_SHA256` 固定发布证书。核验脚本会按 APK 的实际包名、版本、调试标识、签名、资产列表及逐文件摘要检查。构建来源 JSON 同时包含两个提交号、工作区是否有未提交内容、题库与资产摘要。工作区有改动时，仅凭提交号无法重现该包。
 
-cd ../app-shangan/android
-./gradlew assembleProdRelease              # 产物 app/build/outputs/apk/prod/release/
-```
+`tools/publish-app.mjs --version <版本> --code <代码> --dry` 只打印计划。`tools/release-app.mjs --tag <标签> --apk <文件> --dry` 只验证已有正式包。`--no-upload` 只生成本地候选。`--no-push` 仍可能上传，不能用作离线演练。实际发布会影响远端，须单独核准目标和文件。
 
-本地调试：`node server.mjs` → http://localhost:5173
+### 题库与时政
 
-打包 600 MB 题库资源时 `gradle.properties` 需要 `-Xmx6144m`，否则 `Java heap space`。
-
-**发版**：App 用 `node tools/release-app.mjs --tag v0.7 --apk … --version x.y.z --code NN`，题库用 `node tools/publish-release.mjs --tag tiku-<版本> --dir <目录> --files …`，两者都只改 `release/manifest.json` 里的对应段。历史包一律保留，只在同名重传时替换。
+1. 先备份当前数据库、版本标记和索引。对照 `app-assets/report.json` 核验现有成品。旧桌面源库 `tiku.db` 缺少增补题和扩展列，`build-app-assets.mjs` 只能在独立空目录做历史对照。
+2. `node tools/analysis-cycle.mjs --dry` 默认只核查。显式 `--apply` 会先验证备份，再以事务补充源库中的空解析。达到阈值后生成独立候选，不能直接覆盖现有离线库。
+3. 在隔离副本核验成品，运行 `node tools/write-db-version.mjs --check`、`node tools/report-assets.mjs --check` 和 `node tools/build-figures.mjs`。新版题库需同步刷新 `report.json`、`qc-counts.json`、`image-index.json` 和测试快照，核对后再构建。分类统计由 `tools/build-qc-counts.mjs` 生成。
+4. 生成发布候选使用 `tools/build-release-manifest.mjs --base <GitHub 下载前缀> --out <独立目录>`。单独更新题库时保留已发布的应用信息。使用 `tools/publish-release.mjs --tag <标签> --dir <独立目录> --files <文件列表> --dry` 在本地验证，不上传。
+5. `tools/politics-daily.mjs --no-push` 只更新本地文件。时政内容从 `release/politics.json` 统一同步，不从历史镜像反写。
 
 ---
 
 ## 已知限制
 
-| 问题 | 规模 | 原因 |
-| --- | --- | --- |
-| 申论解析 | 覆盖 87.7% | 主观题，源站本就不带详解 |
-| 综应解析 | 覆盖 48.3% | 同上 |
-| 资料分析材料 | 缺 1,382 道（已屏蔽） | 粉笔侧该批题已下架，父题材料取不到 |
-| 全站正确率 | 仅粉笔有 | 华图接口不返回正确率，易错项只对粉笔题生效 |
-| 少数题目内容打码 | 百级 | 平台对未购课内容遮挡，已屏蔽 |
+- 题库有不同来源的卷内副本，不能只按题号认定所有副本答案一致。旧记录没有卷号时，无法凭空还原原卷。
+- 当前快照的题目与材料关系表中，10,618 个带材料编号的题号有 121 个找不到原题。计数、出题及判分跳过缺失项，保留源数据待核实。不要用相邻题补位。
+- 少量题目仍缺答案、解析或有效选项。主观题由用户自评或使用可选的批改功能。AI 请求只在启用后发给用户选择的服务。
+- 自动备份和应用数据处在同一台设备内。换机或卸载前需要确认另存的文件可读取。
+- 离线入口需要可用的系统 WebView。经过调试包与模拟器验证的功能仍需在实际设备上检查安装、通知、存储空间和厂商后台限制。
 
 ---
 

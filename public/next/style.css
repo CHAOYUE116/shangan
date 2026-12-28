@@ -1821,3 +1821,5 @@ html[data-theme="dark"] body.cost-c .cost-strip { background: rgba(120,150,255,.
 .upd-actions .btn-text { background: transparent; color: var(--text-3, #8a90a0); font-weight: 600; }
 html[data-theme="dark"] .upd-sub { color: #9aa3af; }
 html[data-theme="dark"] .upd-tiku { background: #2a2413; color: #f0c987; }
+
+.img-placeholder {display:inline-block;color:var(--muted);border:1px dashed currentColor;padding:2px 6px;border-radius:4px;font-size:.9em}

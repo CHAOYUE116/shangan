@@ -86,7 +86,8 @@ await api.records.deleteNote('custom-888');
 await api.records.deleteNote('custom-999');
 
 // ---- 做题记录 ----
-const q1 = pr[0]; // 直接用出题响应（字段与 questionById 同构，避免题库行随机性导致取到同题）
+const [q1,q2]=engine.all("SELECT q.questionId AS id,q.paperId,q.type,q.chapter,q.answerIndex FROM questions q JOIN papers p ON p.id=q.paperId WHERE p.subjectName='公务员·行测' AND q.type=1 AND coalesce(q.q_bad,0)=0 AND q.chapter='常识判断' AND q.answerIndex>=0 ORDER BY q.id LIMIT 2");
+if(!q1 || !q2 || q1.id===q2.id)throw Error('测试需要两道不同的行测题');
 // 先提交错误，再同日重复提交正确 → 错题保护：保留错题记录 + 新增正确记录（累计做对 3 次才移除）
 await api.records.addRecord({ questionId: q1.id, subject: '公务员·行测', chapter: q1.chapter, type: q1.type, selected: [], correct: false, costMs: 3000, paperId: q1.paperId });
 await api.records.addRecord({ questionId: q1.id, subject: '公务员·行测', chapter: q1.chapter, type: q1.type, selected: [q1.answerIndex], correct: true, costMs: 5000, paperId: q1.paperId });
@@ -97,15 +98,16 @@ await api.records.addRecord({ questionId: q1.id, subject: '公务员·行测', c
 recs = await store.getAll('records');
 ok('records 正确记录同日去重', recs.length === 2 && recs.filter((r) => r.is_correct === 1).length === 1, `(${recs.length} 条)`);
 
-const q2 = pr[1];
+
 await api.records.addRecord({ questionId: q2.id, subject: '公务员·行测', chapter: q2.chapter, type: q2.type, selected: [], correct: false, costMs: 8000, paperId: q2.paperId });
 
 const st = await api.records.stats();
-ok('stats 计数', st.total === 3 && st.done === 1 && st.wrong === 2, JSON.stringify(st));
+ok('stats 计数', st.total === 3 && st.done === 2 && st.wrong === 1 && st.daily[0].c === 2 && st.rate===33, JSON.stringify(st));
 
 const w = await api.records.wrong({ limit: 10 });
-ok('wrong 去重列表', w.total === 2 && typeof w.list[0].content === 'string', JSON.stringify(w.list.map((x) => x.id)));
+ok('wrong 去重列表', w.total === 1 && w.list[0].questionId===q2.id && typeof w.list[0].content === 'string', JSON.stringify(w.list.map((x) => x.id)));
 
+ok('关掉自动移出后，尚未订正三天的题仍在错题本',(await api.records.wrong({keepFixed:true})).total===2);
 const rec = await api.records.recent({ limit: 5 });
 ok('recent 时间倒序且含字段', rec.length === 3 && 'correct' in rec[0] && rec.every((x) => x.questionId === q1.id || x.questionId === q2.id), JSON.stringify(rec.map((x) => x.questionId)));
 
@@ -117,16 +119,16 @@ ok('records 写入即归档 group_key', wrongRows.filter((r) => !String(r.questi
 ok('records 自定义题归档 custom', wrongRows.some((r) => String(r.question_id) === 'custom-1' && r.group_key === 'custom' && r.sub_key === ''));
 // group 过滤
 const wXc = await api.records.wrong({ group: '公务员·行测' });
-ok('wrong group 过滤', wXc.total === 2 && wXc.list.every((x) => !String(x.questionId).startsWith('custom-')), `(${wXc.total})`);
+ok('wrong group 过滤', wXc.total === 1 && wXc.list.every((x) => !String(x.questionId).startsWith('custom-')), `(${wXc.total})`);
 const wCustom = await api.records.wrong({ group: 'custom' });
 ok('wrong custom 组', wCustom.total === 1 && wCustom.list[0].questionId === 'custom-1');
 // 子模块过滤：行测组内某大模块应命中 q1/q2（mapChapterToNode 非空）
 const xcG = await api.records.groups('wrong');
 const xc = xcG.find((x) => x.key === '公务员·行测');
-ok('wrong groups 总览', xc && xc.count === 2 && xc.subs.length > 0 && xc.subs[0].key !== '' && xc.subs[0].name !== '', JSON.stringify(xcG.map((x) => [x.name, x.count])));
+ok('wrong groups 总览', xc && xc.count === 1 && xc.subs.length > 0 && xc.subs[0].key !== '' && xc.subs[0].name !== '', JSON.stringify(xcG.map((x) => [x.name, x.count])));
 const customG = xcG.find((x) => x.key === 'custom');
 ok('wrong groups 自定义组', customG && customG.count === 1);
-ok('wrong groups 固定 5 组', xcG.length === 5 && xcG.map((x) => x.key).join(',') === '公务员·行测,事业编·职测,公务员·申论,事业编·综应,custom');
+ok('wrong groups 五科加自定义', xcG.length === 6 && xcG.map((x) => x.key).join(',') === '公务员·行测,事业编·职测,公务员·申论,事业编·综应,事业编·公基,custom');
 // 收藏/笔记写入归档 + group 过滤（favQ 行测题；笔记用 custom 题）
 const favG = await api.records.favorites({ group: '公务员·行测' });
 ok('favorites 写入归档 + group 过滤', favG.total === 1 && favG.list[0].questionId === favQ.id, JSON.stringify(favG.list));
@@ -147,16 +149,16 @@ ok('organize 幂等', (await api.records.organize('wrong')).fixed === 0 && (awai
 ok('organize 后未分类为空', (await api.records.groups('wrong')).every((x) => x.key !== ''));
 
 // ---- aggregateStats 直测（用真实题 id 保证索引映射存在） ----
-const xcReal = api.query.practice('公务员·行测', { n: 1 })[0];
+const xcReal = q1;
 const slReal = api.query.practice('公务员·申论', { group: '归纳概括题', sub: '全部', n: 1 })[0];
 const agg = aggregateStats([
   { question_id: xcReal.id, subject: '公务员·行测', chapter: xcReal.chapter, is_correct: 1 },
   { question_id: xcReal.id, subject: '公务员·行测', chapter: xcReal.chapter, is_correct: 1 }, // 重复答对
-  { question_id: xcReal.id + 1, subject: '公务员·行测', chapter: xcReal.chapter, is_correct: 0 },
+  { question_id: q2.id, subject: '公务员·行测', chapter: xcReal.chapter, is_correct: 0 },
   { question_id: slReal.id, subject: '公务员·申论', chapter: slReal.chapter, is_correct: 1 },
 ], engine);
-ok('doneBySubject 去重', agg.doneBySubject.get('公务员·行测') === 1 && agg.doneBySubject.get('公务员·申论') === 1);
-ok('chapterStats', agg.chapterStats.get('公务员·行测').get(xcReal.chapter).c === 3 && agg.chapterStats.get('公务员·行测').get(xcReal.chapter).ok === 2);
+ok('doneBySubject 去重', agg.doneBySubject.get('公务员·行测') === 2 && agg.doneBySubject.get('公务员·申论') === 1);
+ok('chapterStats', agg.chapterStats.get('公务员·行测').get(xcReal.chapter).c === 2 && agg.chapterStats.get('公务员·行测').get(xcReal.chapter).ok === 1);
 ok('subStats 索引映射', agg.subStats.has('公务员·申论') && agg.subStats.get('公务员·申论').size > 0, JSON.stringify([...agg.subStats.keys()]));
 
 // ---- 图片层 ----

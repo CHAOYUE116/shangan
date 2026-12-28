@@ -36,7 +36,9 @@ function reviveNativeRow(row) {
 
 function parseNativeResult(s) {
   if (typeof s === 'string' && s.startsWith('{"__error"')) {
-    throw new Error(s.slice(9, s.length - 1));
+    let message;
+    try {message=JSON.parse(s).__error;} catch { /* 旧桥的消息可能含未转义的换行 */ }
+    throw new Error(message || '读取原生题库失败');
   }
   return s;
 }

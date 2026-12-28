@@ -1,0 +1,38 @@
+import {withApp} from './tools/tests/with-app.mjs';
+import assert from 'node:assert/strict';
+await withApp(async({page,counts})=>{
+ const calls={...counts};
+ assert((calls.all||0)<60,'冷启动不读取全部题行');
+ const result=await page.evaluate(async()=>{
+   S.profile={...S.profile,examType:'事业编',scheme:'事业编·山西综合知识'};
+   await openLibrary('事业编·职测');
+   const header=document.querySelector('.lib-head-sub')?.textContent;
+   await loadPapers();
+   const big=await api('/api/papers/9000002');
+   const b=await api('/api/papers/8996018');
+   return {header,total:S.lib.papers.length,hasBad:S.lib.papers.some(p=>!p.questionCount || p.id===8996018 || p.kind==='collection'),rows:big.rowCount,n:big.questions.length,bad:b.questions.length,kind:big.kind};
+ });
+ assert.match(result.header,/可练/);
+ assert(result.total>0);
+ assert.equal(result.hasBad,false);
+ assert.equal(result.n,0);
+ assert.equal(result.bad,0);
+ assert.equal(result.kind,'collection');
+ assert(result.rows>30000);
+ await page.locator('details.card summary').click();
+ await page.locator('[data-act=collection][data-id="9000002"]').click();
+ const fetchPage=async()=>page.evaluate(()=>S.lib.collection.page.questions.map(q=>q.id));
+ await page.locator('[data-act=collection-start]').waitFor();
+ const first=await fetchPage();
+ assert.equal(first.length,20);
+ await page.getByRole('button',{name:'下一组',exact:true}).click();
+ await page.waitForFunction(()=>S.lib.collection.previous.length===1);
+ const next=await fetchPage();assert.equal(new Set([...first,...next]).size,40);
+ await page.getByRole('button',{name:'上一组',exact:true}).click();
+ await page.waitForFunction(()=>S.lib.collection.previous.length===0);
+ assert.deepEqual(await fetchPage(),first);
+ await page.locator('[data-act=collection-start]').click();
+ await page.waitForFunction(()=>S.practice?.open);
+ assert.deepEqual(await page.evaluate(()=>S.practice.qs.map(q=>q.id)),first);
+ console.log({calls,...result,first:first.length,second:next.length});
+});

@@ -4,31 +4,19 @@
 //      → 背题模式点选判分/不跳题/锁定/最后不自动交卷 → 做题模式自动跳题
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import net from 'node:net';
+import {startTestServer,browserOptions} from './tools/tests/with-server.mjs';
 import { chromium } from 'playwright-core';
 
-const PORT = 4500 + Math.floor(Math.random() * 200);
-let server, browser, page;
-
-before(async () => {
-  await new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(PORT, () => { srv.close(resolve); });
-    srv.on('error', reject);
-  });
-  server = spawn(process.execPath, ['server.mjs', String(PORT)], { stdio: 'ignore' });
-  const deadline = Date.now() + 20000;
-  while (Date.now() < deadline) {
-    try { const r = await fetch(`http://localhost:${PORT}/`); if (r.ok) break; } catch {}
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  browser = await chromium.launch({ channel: 'msedge', headless: true });
-  const ctx = await browser.newContext({ viewport: { width: 420, height: 900 } }); // 手机尺寸
-  page = await ctx.newPage();
+let service,base,browser,page;
+before(async()=>{
+  service=await startTestServer();
+  base=service.base;
+  browser=await chromium.launch(browserOptions());
+  const ctx=await browser.newContext({viewport:{width:420,height:900},serviceWorkers:'block'});
+  await ctx.route('**/*',route=>new URL(route.request().url()).origin===base ? route.continue() : route.abort());
+  page=await ctx.newPage();
 });
-
-after(async () => { await browser?.close(); server?.kill(); });
+after(async()=>{try{await browser?.close();}finally{await service?.close();}});
 
 async function openPanel() {
   await page.getByText('公务员·行测', { exact: true }).first().click();
@@ -40,7 +28,7 @@ async function openPanel() {
 }
 
 test('e2e 设置筛选 → 确定 → 模块刷题按筛选出题 + 背题交互', async () => {
-  await page.goto(`http://localhost:${PORT}`);
+  await page.goto(base);
   await page.getByText('公务员·行测', { exact: true }).first().waitFor({ timeout: 15000 });
   const practiceUrls = [];
   page.on('request', (req) => {
@@ -105,7 +93,7 @@ test('e2e 设置筛选 → 确定 → 模块刷题按筛选出题 + 背题交互
 });
 
 test('e2e 申论页无入口按钮', async () => {
-  await page.goto(`http://localhost:${PORT}`);
+  await page.goto(base);
   await page.getByText('公务员·申论', { exact: true }).first().waitFor({ timeout: 10000 });
   await page.getByText('公务员·申论', { exact: true }).first().click();
   await page.getByRole('heading', { name: /专项练习/ }).waitFor({ timeout: 10000 });
@@ -114,7 +102,7 @@ test('e2e 申论页无入口按钮', async () => {
 });
 
 test('e2e 默认做题模式：设置面板默认值 → 模块刷题点选自动跳题', async () => {
-  await page.goto(`http://localhost:${PORT}`);
+  await page.goto(base);
   await page.getByText('公务员·行测', { exact: true }).first().waitFor({ timeout: 10000 });
   await openPanel();
   // 上一用例保存了背题模式 → 改回刷题模式；年份/难度恢复默认

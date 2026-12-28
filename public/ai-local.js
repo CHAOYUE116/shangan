@@ -5,6 +5,21 @@
 //   - AI 解析结果缓存到 IndexedDB（ai_cache），断网/未配置时返回可读的降级提示
 // 与 server.mjs 的 /api/ai/* 返回结构保持一致，app.js 零改动。
 
+import {aiUrl,urlMessage,validateAgent,serviceUrl} from './lib/endpoints.js';
+import {pictureReference} from './lib/image-assets.js';
+import { readQuestionRow } from './lib/local-queries.js';
+
+// 原生 HTTP 可能在退出练习后才完成。取消后不再重试、不再请求下一模型、不写解析缓存。
+function forTask(request, signal) {
+  if (!signal) return request;
+  return async (url, options) => {
+    if (signal.aborted) throw new Error('任务已取消');
+    const result = await request(url, { ...options, signal });
+    if (signal.aborted) throw new Error('任务已取消');
+    return result;
+  };
+}
+
 const STORE_KEY = 'ai_agents_v1'; // 本机智能体配置（localStorage）
 const CACHE_DB = 'kaogong_cache_db';
 const CACHE_STORE = 'ai_cache';
@@ -40,54 +55,37 @@ function idbOpen() {
   });
 }
 
-async function cacheGet(key) {
+async function cacheTransaction(mode, action) {
+  const db = await idbOpen();
   try {
-    const db = await idbOpen();
     return await new Promise((resolve, reject) => {
-      const tx = db.transaction(CACHE_STORE, 'readonly');
-      const r = tx.objectStore(CACHE_STORE).get(key);
-      r.onsuccess = () => resolve(r.result);
-      r.onerror = () => reject(r.error);
+      const tx = db.transaction(CACHE_STORE, mode);
+      tx.onabort = () => reject(tx.error || new Error('解析缓存事务中止'));
+      const result = action(tx.objectStore(CACHE_STORE));
+      tx.oncomplete = () => resolve(result?.result);
     });
-  } catch {
-    return undefined;
-  }
+  } finally { db.close(); }
 }
-
+async function cacheGet(key) {
+  try { return await cacheTransaction('readonly', store => store.get(key)); }
+  catch { return undefined; }
+}
 async function cacheSet(key, value) {
-  try {
-    const db = await idbOpen();
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(CACHE_STORE, 'readwrite');
-      tx.objectStore(CACHE_STORE).put(value, key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    /* 缓存失败不影响主流程 */
-  }
+  try { await cacheTransaction('readwrite', store => store.put(value, key)); }
+  catch { /* 缓存失败不影响主流程 */ }
 }
-
-/** 清空所有 AI 解析缓存（prompt/skill 变更后调用，否则旧解析会一直命中） */
 async function clearExplainCache() {
   try {
-    const db = await idbOpen();
-    const removed = await new Promise((resolve) => {
-      const tx = db.transaction(CACHE_STORE, 'readwrite');
-      const cur = tx.objectStore(CACHE_STORE).openCursor();
-      let n = 0;
+    let removed = 0;
+    await cacheTransaction('readwrite', store => {
+      const cur = store.openCursor();
       cur.onsuccess = () => {
         const c = cur.result;
-        if (!c) { resolve(n); return; }
-        if (String(c.key).startsWith('explain|')) {
-          c.delete();
-          n++;
-        }
+        if (!c) return;
+        if (String(c.key).startsWith('explain|')) { c.delete(); removed++; }
         c.continue();
       };
-      cur.onerror = () => resolve(n);
     });
-    if (removed > 0) console.log('[ai-local] prompt/skill 变更，已清空 ' + removed + ' 条解析缓存');
     return removed;
   } catch { return 0; }
 }
@@ -122,7 +120,7 @@ function persistAgents(agents) {
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(saved));
   } catch (e) {
-    console.warn('AI 配置保存失败', e);
+    throw new Error('AI 配置保存失败，请检查本机可用空间');
   }
 }
 
@@ -152,95 +150,71 @@ function skillsDbOpen() {
   });
 }
 
-async function skillGet(name) {
+async function withSkillsStore(mode, action) {
+  const db = await skillsDbOpen();
   try {
-    const db = await skillsDbOpen();
     return await new Promise((resolve, reject) => {
-      const tx = db.transaction(SKILLS_STORE, 'readonly');
-      const r = tx.objectStore(SKILLS_STORE).get(name);
-      r.onsuccess = () => resolve(r.result);
-      r.onerror = () => reject(r.error);
+      const tx = db.transaction(SKILLS_STORE, mode);
+      tx.onabort = () => reject(tx.error || new Error('技能库事务中止'));
+      const request = action(tx.objectStore(SKILLS_STORE));
+      tx.oncomplete = () => resolve(request.result);
     });
-  } catch { return undefined; }
+  } finally { db.close(); }
 }
 
-async function skillList() {
-  try {
-    const db = await skillsDbOpen();
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction(SKILLS_STORE, 'readonly');
-      const r = tx.objectStore(SKILLS_STORE).getAll();
-      r.onsuccess = () => resolve(r.result || []);
-      r.onerror = () => reject(r.error);
-    });
-  } catch { return []; }
+async function skillGet(name) {
+  try { return await withSkillsStore('readonly', store => store.get(name)); }
+  catch { return undefined; }
+}
+
+async function skillList(strict = false) {
+  try { return (await withSkillsStore('readonly', store => store.getAll())) || []; }
+  catch (error) { if (strict) throw error; return []; }
 }
 
 async function skillPut(skill) {
-  const db = await skillsDbOpen();
-  await new Promise((resolve, reject) => {
-    const tx = db.transaction(SKILLS_STORE, 'readwrite');
-    tx.objectStore(SKILLS_STORE).put(skill);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  await withSkillsStore('readwrite', store => store.put(skill));
 }
 
 async function skillDelete(name) {
-  try {
-    const db = await skillsDbOpen();
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(SKILLS_STORE, 'readwrite');
-      tx.objectStore(SKILLS_STORE).delete(name);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    return true;
-  } catch { return false; }
+  try { await withSkillsStore('readwrite', store => store.delete(name)); return true; }
+  catch { return false; }
 }
 
 // ---------- 备份导出/导入（供 public/backup.js 使用） ----------
 
 /** 导出技能库全量（含 text 全文；仅在用户主动导出备份时调用） */
 export async function exportUserSkills() {
-  const all = await skillList();
-  return all.map((s) => ({
-    name: s.name,
-    description: s.description || '',
-    text: s.text || '',
-    files: s.files || [],
-    created_at: s.created_at || '',
-  }));
+  return skillList(true);
 }
 
-/**
- * 导入技能库。
- * @param {Array} list 备份文件里的 skills
- * @param {{replace?: boolean}} [opts] replace=true 时先清空技能库
- * @returns {Promise<{imported:number, skipped:number}>}
- */
+/** 技能库是独立的数据库。一次替换只提交一个事务，错误时整批回滚。 */
 export async function importUserSkills(list, opts = {}) {
-  if (!Array.isArray(list)) return { imported: 0, skipped: 0 };
-  const replace = !!opts.replace;
-  const existing = await skillList();
-  if (replace) for (const s of existing) await skillDelete(s.name);
-  const names = new Set(replace ? [] : existing.map((s) => s.name));
-  let imported = 0;
-  let skipped = 0;
-  for (const s of list) {
-    if (!s || !s.name) { skipped++; continue; }
-    if (names.has(s.name)) { skipped++; continue; }
-    await skillPut({
-      name: String(s.name),
-      description: String(s.description || ''),
-      text: String(s.text || ''),
-      files: Array.isArray(s.files) ? s.files : [],
-      created_at: String(s.created_at || ''),
+  if (!Array.isArray(list)) throw new Error('技能数据格式错误');
+  const db = await skillsDbOpen();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(SKILLS_STORE, 'readwrite');
+      const table = tx.objectStore(SKILLS_STORE);
+      let imported = 0, failure;
+      tx.oncomplete = () => resolve({ imported, skipped: list.length - imported });
+      tx.onabort = () => reject(failure || tx.error || new Error('技能库写入中止'));
+      const req = table.getAllKeys();
+      req.onsuccess = () => {
+        try {
+          const seen = new Set(opts.replace ? [] : req.result);
+          if (opts.replace) table.clear();
+          for (const skill of list) {
+            if (!skill || typeof skill.name !== 'string' || !skill.name.trim()) throw new Error('技能缺少名称');
+            if (seen.has(skill.name)) continue;
+            seen.add(skill.name);
+            table.put({ ...skill });
+            imported++;
+          }
+        } catch (error) { failure = error; try { tx.abort(); } catch { /* 已中止 */ } }
+      };
     });
-    names.add(String(s.name));
-    imported++;
-  }
-  return { imported, skipped };
+  } finally { db.close(); }
 }
 
 /** 用户技能库列表（不含 text 全文；附 inUse：被哪些智能体引用） */
@@ -282,7 +256,7 @@ async function skillLoadedFor(skillField) {
 // ---------- 视觉识别（多模态）：与 server.mjs callVision 同构（图片真正发给视觉模型） ----------
 async function callVisionLocal(agent, imageDataUrl, mode = 'ocr', request) {
   if (!agent.api_key) return { error: '该 AI 未配置 api_key，请到 AI 设置页填写' };
-  if (!agent.base_url) return { error: '未配置 base_url，请到 AI 设置页填写' };
+  if (!aiUrl(agent.base_url)) return { error: urlMessage };
   const url = String(agent.base_url).replace(/\/+$/, '') + '/chat/completions';
   const text = mode === 'ocr'
     ? '这是一张考生手写或打印的答题纸图片。请逐字准确转写图片中的全部作答文字（包括标点、数字、段落换行）。要求：1) 手写潦草处根据上下文合理推断；2) 不要修改、润色或添加任何内容；3) 只输出识别出的原文，不要任何解释或标记。'
@@ -360,9 +334,9 @@ async function callVisionLocal(agent, imageDataUrl, mode = 'ocr', request) {
 
 async function callChat(agent, userContent, request) {
   // opencode.ai 免费网关无需 api_key；其余网关必须填写（NVIDIA/DeepSeek 等）
-  const isFreeGateway = /opencode\.ai|zen\/v1/i.test(agent.base_url || '');
+  const isFreeGateway = aiUrl(agent.base_url)?.hostname==='opencode.ai';
   if (!agent.api_key && !isFreeGateway) return { error: '该 AI 未配置 api_key，请到 AI 设置页填写' };
-  if (!agent.base_url) return { error: '未配置 base_url，请到 AI 设置页填写' };
+  if (!aiUrl(agent.base_url)) return { error: urlMessage };
   const base = String(agent.base_url).replace(/\/+$/, '');
   const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
 
@@ -383,9 +357,6 @@ async function callChat(agent, userContent, request) {
     stream: false,
   };
   if (agent.reasoning_effort !== 'off') body.reasoning_effort = agent.reasoning_effort || 'low';
-
-  // 调试日志：记录实际发出的请求用的 model（不含 api_key）
-  console.log(`[AICALL] 实际请求: url=${url} model=${body.model}`);
 
   const reqHeaders = { 'Content-Type': 'application/json' };
   if (agent.api_key) reqHeaders.Authorization = `Bearer ${agent.api_key}`;
@@ -495,7 +466,11 @@ export async function createAiApi({ request, tiku, query, defaultsUrl = DEFAULT_
       const agents = loadAgents(defaults);
       const a = agents.find((x) => String(x.id) === String(id));
       if (!a) return { error: '未找到该智能体' };
-      if (fields.api_key === '' || fields.api_key === 'sk-****') delete fields.api_key;
+      const problem=validateAgent(a,fields);
+      if(problem)return {error:problem};
+      const allowed=['name','description','system_prompt','skill','base_url','api_key','model','temperature','max_tokens','enabled','reasoning_effort'];
+      fields=Object.fromEntries(Object.entries(fields).filter(([key])=>allowed.includes(key)));
+      if (!String(fields.api_key||'').trim() || ['sk-****','****'].includes(String(fields.api_key).trim())) delete fields.api_key;
       const enable = fields.enabled;
       delete fields.enabled; // 防止 Object.assign 覆盖规范化后的值
       if (enable !== undefined) a.enabled = enable ? 1 : 0;
@@ -509,7 +484,7 @@ export async function createAiApi({ request, tiku, query, defaultsUrl = DEFAULT_
       if (promptChanged) clearExplainCache();
       const saved = loadAgents(defaults).find((x) => String(x.id) === String(id));
       saved.skill_loaded = await skillLoadedFor(saved.skill);
-      return { ok: true, promptChanged, agent: saved };
+      return { ok: true, promptChanged, agent: {...saved,api_key:'',api_key_masked:maskKey(saved)} };
     },
 
     /** POST /api/ai/agents/:id/test — 用一段文字试调 */
@@ -520,11 +495,12 @@ export async function createAiApi({ request, tiku, query, defaultsUrl = DEFAULT_
     },
 
     /** POST /api/ai/explain — 单题 AI 解析（带本地缓存） */
-    async explain({ questionId, selected, correct, questionData }) {
-      const key = `explain|${questionId}|${selected || ''}|${correct || ''}`;
-      const cached = await cacheGet(key);
+    async explain({ questionId, paperId, selected, correct, questionData, signal }) {
+      // 0 是选项 A，false 是答错，均不能与未作答共享缓存。
+      const key = 'explain|v2|' + JSON.stringify([questionId, paperId, selected, correct]);
+      const cached = questionData ? null : await cacheGet(key);
       if (cached) return { content: cached, cached: true };
-
+      if (signal?.aborted) return { error: '任务已取消' };
       let q = null;
       let customMaterial = '';
       if (questionData && String(questionData.content || questionData.prompt || '').trim()) {
@@ -537,7 +513,7 @@ export async function createAiApi({ request, tiku, query, defaultsUrl = DEFAULT_
         customMaterial = String(questionData.material || '').trim();
       } else if (tiku) {
         try {
-          q = tiku.get('SELECT * FROM questions WHERE questionId = ?', questionId);
+          q = readQuestionRow(tiku, questionId, paperId);
         } catch {
           q = null;
         }
@@ -551,6 +527,7 @@ export async function createAiApi({ request, tiku, query, defaultsUrl = DEFAULT_
         lines.push(`${letter}. ${stripHtml(o)}`);
       });
       // 材料题：把材料原文带进 prompt（数据在材料里，题干只是问题）
+      if (!customMaterial) customMaterial = q.material || '';
       let matImgCount = 0;
       if (customMaterial) {
         let matText = stripHtml(customMaterial).trim();
@@ -558,9 +535,9 @@ export async function createAiApi({ request, tiku, query, defaultsUrl = DEFAULT_
         lines.push(`材料：\n${matText}`);
       } else if (tiku) {
         try {
-          const mm = tiku.get('SELECT material_id FROM q_material_map WHERE question_id = ? LIMIT 1', questionId);
+          const mm = tiku.get('SELECT material_id FROM q_material_map WHERE subject = ? AND question_id = ? ORDER BY material_id LIMIT 1', q.subject, questionId);
           if (mm && mm.material_id != null) {
-            const mt = tiku.get('SELECT content FROM q_materials WHERE material_id = ? LIMIT 1', mm.material_id);
+            const mt = tiku.get('SELECT content FROM q_materials WHERE subject = ? AND material_id = ? LIMIT 1', q.subject, mm.material_id);
             if (mt && mt.content) {
               matImgCount = (mt.content.match(/<img/g) || []).length;
               let matText = stripHtml(mt.content).trim();
@@ -587,9 +564,9 @@ export async function createAiApi({ request, tiku, query, defaultsUrl = DEFAULT_
         const matImgUrls = [];
         if (tiku && matImgCount) {
           try {
-            const mm = tiku.get('SELECT material_id FROM q_material_map WHERE question_id = ? LIMIT 1', questionId);
+            const mm = tiku.get('SELECT material_id FROM q_material_map WHERE subject = ? AND question_id = ? ORDER BY material_id LIMIT 1', q.subject, questionId);
             if (mm && mm.material_id != null) {
-              const mt = tiku.get('SELECT content FROM q_materials WHERE material_id = ? LIMIT 1', mm.material_id);
+              const mt = tiku.get('SELECT content FROM q_materials WHERE subject = ? AND material_id = ? LIMIT 1', q.subject, mm.material_id);
               if (mt && mt.content) {
                 const mimgRe = /<img[^>]+src=["']([^"']+)["']/g;
                 let mim;
@@ -601,12 +578,17 @@ export async function createAiApi({ request, tiku, query, defaultsUrl = DEFAULT_
         const all = [...imgUrls.slice(0, 4), ...matImgUrls.slice(0, 3)];
         if (all.length) {
           const downloads = await Promise.all(all.map(async (u) => {
-            if (!/^https?:\/\//i.test(u)) return null;
+            const source=pictureReference(u);
+            if(!source)return null;
             try {
+              if (signal?.aborted) return null;
               const ctrl = new AbortController();
-              const t = setTimeout(() => ctrl.abort(), 10000);
-              const r = await fetch(u, { signal: ctrl.signal });
-              clearTimeout(t);
+              const abort = () => ctrl.abort();
+              signal?.addEventListener('abort', abort, { once: true });
+              const t = setTimeout(abort, 10000);
+              let r;
+              try { r = await fetch(source.href, { signal:ctrl.signal, redirect:'error', credentials:'omit' }); }
+              finally { clearTimeout(t); signal?.removeEventListener('abort', abort); }
               if (!r.ok) return null;
               const buf = await r.arrayBuffer();
               if (buf.byteLength > 5 * 1024 * 1024) return null; // 单图 ≤ 5MB
@@ -618,37 +600,33 @@ export async function createAiApi({ request, tiku, query, defaultsUrl = DEFAULT_
                 fr.readAsDataURL(blob);
               });
               return dataUrl;
-            } catch (e) { console.warn('[explain-img] 下载失败', String(u).slice(0, 60), e.message); return null; }
+            } catch (e) { return null; }
           }));
           const imgs = downloads.filter(Boolean);
-          console.warn('[explain-img] 图数=' + all.length + ' 下载成功=' + imgs.length);
           if (imgs.length) {
             const imgAgent = loadAgents(defaults).find((x) => x.role === 'image-reader');
             if (imgAgent && imgAgent.api_key && imgAgent.base_url) {
-              console.warn('[explain-img] 转写 agent: ' + imgAgent.model + ' @ ' + imgAgent.base_url);
-              const v = await callVisionLocal(imgAgent, imgs, 'describe', request);
+              const v = await callVisionLocal(imgAgent, imgs, 'describe', forTask(request, signal));
               if (v.content) imageNote = v.content.trim();
-              else if (v.error) { imageNote = `（图片转写失败：${String(v.error).slice(0, 100)}）`; console.warn('[explain-img] 转写失败:', String(v.error).slice(0, 200)); }
+              else if (v.error) { imageNote = `（图片转写失败：${String(v.error).slice(0, 100)}）`; }
             } else {
               imageNote = '（题目含图片，但识图转写员未配置 api_key，无法读取图片内容）';
-              console.warn('[explain-img] 识图转写员未配置 key/base_url');
             }
           }
         }
-        console.warn('[explain-img] imageNote=' + (imageNote ? imageNote.slice(0, 60) : '空'));
       } catch { /* 图片转写失败不阻塞文字解析 */ }
       if (imageNote) lines.push(`题目图片内容（AI 识图转写）：\n${imageNote.slice(0, 4000)}`);
       lines.push(`正确答案：${q.answer || '（无标准答案）'}`);
-      if (selected) lines.push(`我的作答：${selected}`);
+      if (selected != null) lines.push(`我的作答：${[selected].flat().map(x => Number.isInteger(x) ? 'ABCDEFGH'[x] : x).join('')}`);
       const agent = loadAgents(defaults).find((x) => x.role === 'xingce-explainer') || loadAgents(defaults)[0];
       if (!agent) return { error: 'AI 设置不可用' };
-      const r = await callChat(agent, lines.join('\n'), request);
-      if (r.content) await cacheSet(key, r.content);
+      const r = await callChat(agent, lines.join('\n'), forTask(request, signal));
+      if (r.content && !questionData && !signal?.aborted) await cacheSet(key, r.content);
       return r;
     },
 
     /** POST /api/ai/chat — 围绕当前题目的追问（带题目、答案、解析和对话历史） */
-    async chat({ questionId, messages = [], questionData, explanation }) {
+    async chat({ questionId, paperId, messages = [], questionData, explanation, signal }) {
       const agent = loadAgents(defaults).find((x) => x.role === 'xingce-explainer') || loadAgents(defaults)[0];
       if (!agent) return { error: 'AI 设置不可用' };
       if (!agent.api_key || !agent.base_url) return { error: '该 AI 未配置 api_key，请到 AI 设置页填写' };
@@ -662,7 +640,7 @@ export async function createAiApi({ request, tiku, query, defaultsUrl = DEFAULT_
           material: String(questionData.material || ''),
         };
       } else if (tiku && questionId != null) {
-        try { q = tiku.get('SELECT content, options, answer, analysis FROM questions WHERE questionId = ?', questionId); } catch { q = null; }
+        try { q = readQuestionRow(tiku, questionId, paperId); } catch { q = null; }
       }
       if (!q) return { error: '题目不存在，无法继续追问' };
       const opts = JSON.parse(q.options || '[]');
@@ -679,7 +657,7 @@ export async function createAiApi({ request, tiku, query, defaultsUrl = DEFAULT_
         .join('\n');
       if (history) lines.push(`【对话记录】\n${history}`);
       lines.push('请只回答考生最后一个问题：不要重复整题解析，结合题目/选项/解析说明；信息不足时明确指出，不要编造；可用分点。');
-      return callChat(agent, lines.join('\n'), request);
+      return callChat(agent, lines.join('\n'), forTask(request, signal));
     },
 
     /** POST /api/ai/ocr — 识图转写（image 为 dataURL）；与 server 同构：
@@ -805,25 +783,27 @@ export async function createAiApi({ request, tiku, query, defaultsUrl = DEFAULT_
     },
 
     /** POST /api/ai/grade — 申论/主观题批改 */
-    async grade({ questionId, answer, image }) {      const agent = loadAgents(defaults).find((x) => x.role === 'shenlun-grader');
+    async grade({ questionId, paperId, answer, image, signal }) {
+      const agent = loadAgents(defaults).find((x) => x.role === 'shenlun-grader');
       if (!agent) return { error: '申论批改 AI 未启用，请到 AI 设置页配置' };
       if (!answer && !image) return { error: '缺少作答内容' };
       let q = null;
       if (tiku && questionId) {
         try {
-          q = tiku.get('SELECT * FROM questions WHERE questionId = ?', questionId);
+          q = readQuestionRow(tiku, questionId, paperId);
         } catch {
           q = null;
         }
       }
+      if (questionId && !q) return { error: '题目不存在或与试卷不符' };
       // 从题干提取分值（如"（15分）"，与 server.mjs 同构）
       const scoreMatch = (q?.content || '').match(/[（(]\s*(\d{1,2})\s*分\s*[）)]/);
       const fullScore = scoreMatch ? scoreMatch[1] : null;
       const lines = [];
       if (q) lines.push(`【题目要求】${stripHtml(q.content)}`);
       // 自动关联给定材料（优先题干引用的"给定资料N"精确取块，否则整卷合并；与 server.mjs 同构）
-      let materialText = '';
-      if (q && q.paperId && query && typeof query.paperMaterials === 'function') {
+      let materialText = q?.material || '';
+      if (!materialText && q && q.paperId && query && typeof query.paperMaterials === 'function') {
         try {
           const blocks = query.paperMaterials(q.paperId);
           if (Array.isArray(blocks) && blocks.length) {
@@ -844,7 +824,7 @@ export async function createAiApi({ request, tiku, query, defaultsUrl = DEFAULT_
       if (answer) lines.push(`【用户作答】${answer}`);
       if (image) lines.push(`作答图片：${String(image).slice(0, 200)}`);
       lines.push('\n评分必须按【满分】口径（禁止按 100 分制），先定档再给分（小题一档顶格 90%、大作文一类文顶格 80%）；不得编造考试统计、考场数据或题目出处。');
-      const r = await callChat(agent, lines.join('\n'), request);
+      const r = await callChat(agent, lines.join('\n'), forTask(request, signal));
       if (r.content) return { content: r.content, fullScore };
       return r;
     },
@@ -903,7 +883,7 @@ export async function createAiApi({ request, tiku, query, defaultsUrl = DEFAULT_
     /** POST /api/skills/fetch — URL 拉取技能包（App 端 CapacitorHttp 直连，无 CORS） */
     async fetchSkillUrl(url) {
       const u = String(url || '').trim();
-      if (!/^https?:\/\//i.test(u)) return { error: '仅支持 http(s) 链接' };
+      if (!serviceUrl(u,{query:true}))return {error:'仅支持 HTTPS 下载链接'};
       try {
         let base64 = '';
         let contentType = '';

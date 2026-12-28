@@ -34,6 +34,7 @@ _auth-rollback-backup/
 *.db.gz
 *.db.jar
 *.sqlite
+# 本地题图、技能包和数据库只参与完整构建。公开仓库保留索引与校验代码。
 app-assets/
 backup/
 粉笔/
@@ -185,7 +186,7 @@ public/tarzan-img/
 /docs/superpowers/
 /release/*.meta.json
 
-# ������Ʋ��CSV/xlsx ����󣬰��豾�����ɣ�
+# 本地统计报表可重新生成
 /report/
 
 .gh-token
@@ -195,3 +196,8 @@ public/tarzan-img/
 
 # 华图/粉笔采集中间产物与 token（仅本地）
 research/
+
+# 原始纠错与本机导出的摘要不入库
+/feedback/*.jsonl
+/feedback/*.csv
+/feedback/*.jsonl.*

@@ -92,7 +92,7 @@ export function kindFromBytes(bytes) {
 
 /** base64 → Uint8Array（浏览器 atob；Node 侧自动退化） */
 export function base64ToBytes(b64) {
-  if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(String(b64), 'base64'));
+  if (typeof globalThis.Buffer !== 'undefined') return new Uint8Array(globalThis.Buffer.from(String(b64), 'base64'));
   try {
     const bin = atob(String(b64));
     const bytes = new Uint8Array(bin.length);

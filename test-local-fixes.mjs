@@ -1,5 +1,5 @@
 // 修复验证测试（node --test）：
-//   - 清空错题本只删错题（保留正确题与统计）
+//   - 清空错题本仅归档，保留所有历史与统计
 //   - byChapter 数组格式（弱项检测输入）
 //   - addRecord 同日去重 + onChanged 刷新 stats
 //   - dayStart 按中国时区（UTC+8）
@@ -27,11 +27,13 @@ function mockStore() {
 const mockTiku = {
   get(sql, ...args) {
     if (sql.includes('FROM questions')) {
-      return { questionId: args[0], paperId: 1, type: 1, content: '', contentHtml: '<img src="https://x/y.png">', options: '[]', answer: 'A' };
+      return { questionId: args[0], paperId: 7, type: 1, content: '', contentHtml: '<img src="https://x/y.png">', options: '[]', answer: 'A' };
     }
     return null;
   },
-  all() { return []; },
+  all(sql, ...ids) {
+    return sql.includes('FROM questions') ? ids.map(id => this.get(sql, id)) : [];
+  },
 };
 
 test('addRecord 同日去重 + onChanged 刷新 stats', async () => {
@@ -46,15 +48,15 @@ test('addRecord 同日去重 + onChanged 刷新 stats', async () => {
     stats.subStats = fresh.subStats;
   });
   await records.addRecord({ questionId: 1001, subject: '公务员·行测', chapter: '常识判断', correct: true, paperId: 7 });
-  await records.addRecord({ questionId: 1001, subject: '公务员·行测', chapter: '常识判断', correct: true, paperId: 7 }); // 同日重复 → 覆盖
+  await records.addRecord({ questionId: 1001, subject: '公务员·行测', chapter: '常识判断', correct: true, paperId: 7 }); // 完全相同的重试不重复触发统计
   const all = await store.getAll('records');
   assert.strictEqual(all.length, 1, '同日同题同卷应去重为 1 条');
-  assert.strictEqual(changed, 2, 'onChanged（stats 刷新回调）应被调用 2 次');
+  assert.strictEqual(changed, 1, '完全相同的重试仅刷新一次统计');
   assert.strictEqual(stats.doneBySubject.get('公务员·行测'), 1, 'doneBySubject 应更新');
   assert.strictEqual(stats.chapterStats.get('公务员·行测')?.get('常识判断')?.c, 1, 'chapterStats 应更新');
 });
 
-test('清空错题本只删错题（保留正确题与统计）', async () => {
+test('清空错题本仅归档，保留所有历史与统计', async () => {
   const store = mockStore();
   const records = createRecordsApi(store, mockTiku);
   await records.addRecord({ questionId: 2001, subject: '公务员·行测', chapter: '言语理解', correct: true, paperId: 7 });
@@ -67,7 +69,9 @@ test('清空错题本只删错题（保留正确题与统计）', async () => {
   assert.strictEqual(r.ok, true);
   const after = await handler('/api/records/stats');
   assert.strictEqual(after.wrong, 0, '清空后错题应为 0');
-  assert.strictEqual(after.total, 1, '正确题记录应保留（total=1）');
+  assert.strictEqual(r.archived, 2);
+  assert.strictEqual(after.total, 3, '两条错题历史和一条正确历史都应保留');
+  assert.strictEqual((await store.getAll('records')).filter(row => row.archived).length, 2);
   const wrongList = await handler('/api/records/wrong');
   assert.strictEqual(wrongList.total, 0, '错题本应为空');
   // 单条删除

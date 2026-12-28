@@ -3,31 +3,16 @@
 // 运行：node --test test-random-practice-count.mjs（自动起 server 于随机端口，测完关闭）
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import net from 'node:net';
+import {startTestServer} from './tools/tests/with-server.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { createLocalApi } from './lib/local-queries.mjs';
 
-const PORT = 3900 + Math.floor(Math.random() * 200);
-let server, base;
-
+let service, base;
 before(async () => {
-  await new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(PORT, () => { srv.close(resolve); });
-    srv.on('error', reject);
-  });
-  server = spawn(process.execPath, ['server.mjs', String(PORT)], { stdio: 'ignore' });
-  // 轮询等待服务就绪（替代固定 sleep，避免并发跑多个 server 时启动慢导致误报）
-  const deadline = Date.now() + 20000;
-  while (Date.now() < deadline) {
-    try { const r = await fetch(`http://localhost:${PORT}/`); if (r.ok) break; } catch {}
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  base = `http://localhost:${PORT}`;
+  service=await startTestServer();
+  base=service.base;
 });
-
-after(() => { server?.kill(); });
+after(async () => { await service?.close(); });
 
 const enc = encodeURIComponent;
 async function count(path) {
@@ -64,7 +49,8 @@ test('行测·常识判断（非材料模块）固定 15 题（不误判为材�
 test('行测·政治理论（非材料模块）固定 15 题', () => assertExact(`/api/practice?subject=${XC}&group=${enc('政治理论')}&sub=${enc('全部')}&n=15`, 15));
 test('行测·全科目随机固定 15 题', () => assertExact(`/api/practice?subject=${XC}&n=15`, 15));
 test('行测·chapters 路径（材料模块）15-20 题', () => assertRange(`/api/practice?subject=${XC}&chapters=${enc('言语理解与表达,判断推理')}&n=15`, 15, 20));
-test('行测·chapters 路径（非材料模块）固定 15 题', () => assertExact(`/api/practice?subject=${XC}&chapters=${enc('数学运算')}&n=15`, 15));
+test('行测·chapters 路径（非材料模块）固定 15 题', () => assertExact(`/api/practice?subject=${XC}&chapters=${enc('数量关系')}&n=15`, 15));
+test('行测·不存在的章节不得回退为全科随机', () => assertExact(`/api/practice?subject=${XC}&chapters=${enc('不存在的测试章节')}&n=15`, 0));
 test('职测·言语理解与表达（材料模块）15-20 题', () => assertRange(`/api/practice?subject=${ZC}&group=${enc('言语理解与表达')}&sub=${enc('全部')}&n=15`, 15, 20));
 test('职测·资料分析（材料模块）15-20 题', () => assertRange(`/api/practice?subject=${ZC}&group=${enc('资料分析')}&sub=${enc('全部')}&n=15`, 15, 20));
 test('职测·全科目随机固定 15 题', () => assertExact(`/api/practice?subject=${ZC}&n=15`, 15));

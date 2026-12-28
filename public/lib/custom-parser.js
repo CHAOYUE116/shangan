@@ -700,7 +700,8 @@ export function parseImages(v) {
 /** 按角色过滤图片并生成 <img> 标签串（dataURL 直接内联，渲染层 sanitizeHtml 放行 data:image） */
 export function customImagesHtml(images, role) {
   return parseImages(images)
-    .filter((im) => im && im.role === role && im.dataUrl)
+    .filter((im) => im && im.role === role && typeof im.dataUrl==='string' &&
+      /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=\r\n]+$/i.test(im.dataUrl))
     .map((im) => `<img src="${im.dataUrl}" alt="题目图片">`)
     .join('');
 }

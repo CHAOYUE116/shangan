@@ -1,97 +1,51 @@
 #!/usr/bin/env node
-/**
- * tools/analysis-cycle.mjs — 解析补采的「一轮」：回填 → 质检 → 达标才发版
- *
- * 定时任务每 6 小时跑一次：
- *   1. backfill-from-api.mjs --apply      把新采到的解析写进 tiku.db（严格匹配，宁可少填）
- *   2. verify-analysis.mjs                四维质检（覆盖 / 答案一致 / 串题 / 空壳）
- *   3. audit-analysis-fit.mjs             字面重合度（只看客观题科目）
- *   4. 累计新增 ≥ THRESHOLD 才重建 assets / 升版本 / 打 delta / 生成 manifest / 上传 / push
- *
- * 用法：
- *   node tools/analysis-cycle.mjs              正常一轮（达标自动发版）
- *   node tools/analysis-cycle.mjs --dry        只回填+质检，不发版
- *   node tools/analysis-cycle.mjs --force      不管阈值直接发版
- */
+// 默认预检。--apply 执行有备份的源库回填，累计满 3000 条时生成独立候选目录。
+// --apply --force 忽略阈值。此工具不替换成品，不上传。
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import {parseArgs} from 'node:util';
+import {execFileSync} from 'node:child_process';
+import {DatabaseSync} from 'node:sqlite';
+import {fileURLToPath} from 'node:url';
+import {stageAnalysis} from './lib/analysis-candidate.mjs';
+import {validateManifest} from './lib/release-manifest.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(__dirname, '..');
-const APP = path.resolve(ROOT, '..');
-const argv = process.argv.slice(2);
-const DRY = argv.includes('--dry');
-const FORCE = argv.includes('--force');
-const THRESHOLD = 3000;
-const LOG = path.resolve(APP, 'research', 'analysis-cycle.log');
-
-const log = (m) => {
-  const line = `[${new Date().toISOString()}] ${m}`;
-  console.log(line);
-  try { fs.appendFileSync(LOG, line + '\n'); } catch {}
-};
-const run = (cmd, args, opts = {}) => {
-  log(`▶ ${cmd} ${args.join(' ')}`);
-  const r = spawnSync(cmd, args, { cwd: opts.cwd || ROOT, encoding: 'utf8', shell: false, env: process.env });
-  const out = `${r.stdout || ''}${r.stderr || ''}`.trim();
-  out.split('\n').slice(-14).forEach((l) => l && log('  ' + l));
-  return { code: r.status, out };
-};
-
-const db = new DatabaseSync(path.join(ROOT, 'tiku.db'));
-const emptyNow = () => db.prepare(`SELECT COUNT(1) c FROM questions WHERE analysis IS NULL OR TRIM(analysis) = ''`).get().c;
-const before = emptyNow();
-log(`起点：空解析 ${before} 题`);
-
-// 1. 回填
-run('node', ['tools/backfill-from-api.mjs', '--apply']);
-const after = emptyNow();
-const gained = before - after;
-log(`回填完成：空解析 ${after} 题（本轮补 ${gained}）`);
-
-// 2. 质检
-run('node', ['tools/verify-analysis.mjs']);
-run('node', ['tools/audit-analysis-fit.mjs', '--limit', '0']);
-
-const stateFile = path.resolve(APP, 'research', 'analysis-cycle-state.json');
-let state = { pending: 0 };
-try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch {}
-state.pending = (state.pending || 0) + gained;
-fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
-log(`累计待发版新增：${state.pending} 题（阈值 ${THRESHOLD}）`);
-
-if (DRY || (!FORCE && state.pending < THRESHOLD)) {
-  log('未达发版条件，本轮结束');
-  process.exit(0);
+const root=fileURLToPath(new URL('../',import.meta.url));
+const {values:opts}=parseArgs({options:{apply:{type:'boolean'},dry:{type:'boolean'},force:{type:'boolean'}}});
+if(opts.apply && opts.dry)throw Error('不能同时指定 --dry 和 --apply');
+const run=(tool,...args)=>execFileSync(process.execPath,['tools/'+tool+'.mjs',...args],{
+  cwd:root,stdio:'inherit',windowsHide:true,
+});
+function empty(){
+  const db=new DatabaseSync(path.join(root,'tiku.db'),{readOnly:true});
+  try{return db.prepare("SELECT COUNT(*) n FROM questions WHERE trim(coalesce(analysis,''))=''").get().n;}
+  finally{db.close();}
 }
-
-// 3. 发版
-const verFile = path.join(ROOT, 'app-assets', 'db-version.txt');
-const curVer = fs.readFileSync(verFile, 'utf8').trim().split(/\s+/)[0];       // 0.5.14-20261110-1450
-const [semver] = curVer.split('-');
-const [maj, min, patch] = semver.split('.').map(Number);
-const d = new Date();
-const p2 = (n) => String(n).padStart(2, '0');
-const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}`;
-const dbVer = `${maj}.${min}.${patch + 1}-${stamp}`;
-log(`准备发版：${curVer} → ${dbVer}`);
-
-const oldGz = path.join(APP, 'dist', 'release', 'tiku_app.db.gz');
-const oldDb = path.join(APP, 'dist', 'release', 'tiku_app.db.old');
-if (fs.existsSync(oldGz)) {
-  const zlib = await import('node:zlib');
-  const buf = zlib.gunzipSync(fs.readFileSync(oldGz));
-  fs.writeFileSync(oldDb, buf);
-  log(`旧库已解出 ${(buf.length / 1048576).toFixed(1)} MB 供 delta 用`);
+const stateFile=path.resolve(root,'../research/analysis-cycle-state.json');
+const state=fs.existsSync(stateFile)?JSON.parse(fs.readFileSync(stateFile,'utf8')):{pending:0};
+if(!Number.isSafeInteger(state.pending)||state.pending<0)throw Error('待发版数量无效');
+function save(){
+  const temp=stateFile+'.'+process.pid+'.tmp';
+  fs.writeFileSync(temp,JSON.stringify(state,null,2)+'\n',{flag:'wx'});
+  fs.renameSync(temp,stateFile);
 }
-
-run('node', ['build-app-assets.mjs'], { cwd: ROOT });
-run('node', ['tools/write-db-version.mjs', dbVer]);
-
-if (fs.existsSync(oldDb)) {
-  run('node', ['tools/build-tiku-delta.mjs', '--old', oldDb, '--new', path.join(ROOT, 'tiku.db'), '--from', 'AUTO', '--to', dbVer, '--out', path.join(APP, 'dist', 'release')]);
+const before=empty();
+run('backfill-from-api',...(opts.apply?['--apply']:[]));
+if(opts.apply){
+  state.pending+=Math.max(0,before-empty());
+  save();
 }
-log('assets / delta 已重建。上传与发布请人工确认 manifest 后执行 publish-release。');
+run('verify-analysis');
+run('audit-analysis-fit','--limit','0');
+console.log('累计补充解析',state.pending);
+if(!opts.apply || (!opts.force && state.pending<3000))process.exit(0);
+const staged=stageAnalysis(root);
+if(!staged.changed){ console.log('没有可精确匹配的空解析');process.exit(0); }
+const current=validateManifest(JSON.parse(fs.readFileSync(path.join(root,'release/manifest.json'),'utf8')));
+if(current.tiku.dbVersion===staged.from && current.tiku.full.sha256===staged.baseSha256){
+  run('build-tiku-delta','--old',staged.original,'--new',staged.file,'--from',staged.from,'--to',staged.to,'--out',path.join(staged.dir,'release'));
+}else console.log('缺少已发布的同版本基准库，跳过增量');
+state.pending=0;
+state.candidate=path.basename(staged.dir);
+save();
+console.log('候选目录',staged.dir,'回填',staged.changed,'条。请先核对，再单独发版。');

@@ -1,42 +1,19 @@
-// 一次性把版本号推到指定值：public/next/app.js 的 APP_VERSION + android build.gradle 的 versionCode/versionName
-// 用法：node tools/bump-version.mjs 0.1.34 35
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(__dirname, '..');
-
-const ver = process.argv[2];
-const code = process.argv[3];
-if (!ver || !code) {
-  console.error('用法: node tools/bump-version.mjs <versionName> <versionCode>');
-  process.exit(1);
+#!/usr/bin/env node
+// 用法见 README。版本同步不修改已发布清单、题库标记或本机数据。
+import {fileURLToPath} from 'node:url';
+import {applyVersions,verifyVersions,versionPlan} from './lib/project-version.mjs';
+const root=fileURLToPath(new URL('../',import.meta.url));
+const args=process.argv.slice(2);
+if(args.length===1 && args[0]==='--check') {
+  console.log('本地版本一致',verifyVersions(root));
+} else {
+  const [version,code,mode]=args;
+  if(!/^\d+$/.test(code||'') || (mode && mode!=='--dry-run') || args.length>3)
+    throw Error('用法 node tools/bump-version.mjs <versionName> <versionCode> [--dry-run] 或 --check');
+  const plan=versionPlan(root,{version,versionCode:Number(code)});
+  console.log('当前',plan.current,'目标',plan.next,'计划更新',plan.jobs.map(job=>job.relative));
+  if(mode!=='--dry-run') {
+    applyVersions(plan);
+    console.log('版本回读一致',verifyVersions(root));
+  }
 }
-
-const appJs = path.join(root, 'public/next/app.js');
-let s = fs.readFileSync(appJs, 'utf8');
-const before = s;
-s = s.replace(/const APP_VERSION = '[^']*';/, `const APP_VERSION = '${ver}';`);
-if (s === before) {
-  console.error('app.js 里没找到 APP_VERSION 定义');
-  process.exit(1);
-}
-fs.writeFileSync(appJs, s, 'utf8');
-
-const gradle = path.join(root, '../app-shangan/android/app/build.gradle');
-let g = fs.readFileSync(gradle, 'utf8');
-const g0 = g;
-g = g.replace(/versionCode\s+\d+/, `versionCode ${code}`);
-g = g.replace(/versionName\s+"[^"]*"/, `versionName "${ver}"`);
-if (g === g0) {
-  console.error('build.gradle 里没找到 versionCode/versionName');
-  process.exit(1);
-}
-fs.writeFileSync(gradle, g, 'utf8');
-
-const check = fs.readFileSync(appJs, 'utf8').match(/const APP_VERSION = '([^']*)'/);
-const gc = fs.readFileSync(gradle, 'utf8').match(/versionCode\s+(\d+)/);
-const gn = fs.readFileSync(gradle, 'utf8').match(/versionName\s+"([^"]*)"/);
-console.log(`APP_VERSION = ${check[1]}`);
-console.log(`versionCode = ${gc[1]}  versionName = ${gn[1]}`);

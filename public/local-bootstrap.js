@@ -3,11 +3,10 @@
 // 用动态 import() 保持同步设置标记：app.js 顶层调用 api() 时 __LOCAL_API_PROMISE__ 已就绪。
 // 职责：
 //   1. 检测本地模式（window.Capacitor 存在，或 URL 带 ?local=1）
-//   2. 加载 sql.js 引擎（tiku_app.db）+ 公式图 images.db 导入 IndexedDB
+//   2. Android 只用原生只读题库。浏览器显式联调时才从外部预览目录加载 sql.js。
 //   3. 初始化 IndexedDB 记录存储 + 本地 API + AI（直调 OpenAI 兼容接口）
 //   4. 注册图片离线 Service Worker（公式图 / 真图形缓存）
 //   5. 暴露 window.__LOCAL_API_PROMISE__，app.js 的 api() 检测后自动走本地路由
-// 说明：阶段 5 打包 App 时把 sql.js 引擎换成 capacitor-sqlite，接口不变（get/all/run）。
 
 window.__LOCAL_API_PROMISE__ = null;
 
@@ -26,7 +25,8 @@ if (isLocalMode()) {
   };
   setBootProgress(8);
   window.__LOCAL_API_PROMISE__ = (async function () {
-    // ---------- 1. 题库引擎：原生 SQLite 同步桥优先（Capacitor App 主路径，内存友好），sql.js 兜底（浏览器联调） ----------
+    // APK 只放一份原生数据库，不向 WebView 暴露或再加载整库。
+    const inShell=!!window.Capacitor?.isNativePlatform?.() || !!window.NativeDB;
     const engine = await import('./sqljs-engine.js');
     setBootProgress(20);
     let tiku = null;
@@ -36,25 +36,23 @@ if (isLocalMode()) {
         tiku = engine.loadNativeEngine();
         nativeMode = true;
       } catch (e) {
-        console.warn('原生题库加载失败，回退 sql.js：', e.message);
-        tiku = null;
+        throw new Error('原生题库打开失败');
       }
     }
+    if (!tiku && inShell)throw new Error("未能连接原生题库");
     if (!tiku) {
-      // 兼容两种部署：浏览器联调（../app-assets/）与 Capacitor 打包（./app-assets/）
+      // 浏览器单独预览且显式提供本地测试库时才启用。
       async function firstExisting(candidates) {
         for (const c of candidates) {
           try {
             const r = await fetch(c, { method: 'HEAD' });
-            if (r.ok) return c;
+            if (r.ok && !/text\/html/i.test(r.headers.get('content-type')||'')) return c;
           } catch {
             /* 继续尝试 */
           }
         }
-        return candidates[0];
+        throw new Error("浏览器预览缺少离线测试库");
       }
-      // 注意：Android aapt2 打包 assets 时会自动解压 .gz 文件并去掉扩展名（tiku_app.db.gz → tiku_app.db），
-      // 因此 App 内直接请求未压缩的 tiku_app.db；浏览器联调（../app-assets/）同样用未压缩版
       const dbUrl = await firstExisting(['./app-assets/tiku_app.db', '../app-assets/tiku_app.db']);
       const imagesUrl = await firstExisting(['../app-assets/images.db', './app-assets/images.db']);
       tiku = await engine.loadSqljsEngine({ gzUrl: dbUrl, imagesUrl });
@@ -64,6 +62,13 @@ if (isLocalMode()) {
     setBootProgress(60);
     const { initLocalApiBrowser } = await import('./local-api.js');
     // 原生桥按 SQL 内容自动路由 tiku_app.db / images.db，可直接复用为图片引擎（公式图可用）
+    // 统计历史时也要使用与目录相同的可练题号。校验由 catalog.currentCounts 完成。
+    try {
+      const response=await fetch('qc-counts.json');
+      if(response.ok)window.__QC_COUNTS__=await response.json();
+    } catch { /* 使用动态目录 */ }
+    const {currentCounts}=await import('./lib/catalog.js');
+    tiku.blockedIds=new Set(currentCounts()?.blocked||[]);
     const api = await initLocalApiBrowser({ tiku, images: nativeMode ? tiku : null });
     // 公式图交给渲染层直接查 images.db 换 data: URL —— WebView 里 Service Worker
     // 注册必然失败，sw-local.js 那套拦截在 App 内等于没装，所以不再依赖它。
@@ -91,8 +96,9 @@ if (isLocalMode()) {
     if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.CapacitorHttp) {
       const CapacitorHttp = window.Capacitor.Plugins.CapacitorHttp;
       request = async function (url, opts) {
+        if (opts.signal?.aborted) throw new Error('任务已取消');
         const r = await CapacitorHttp.request({
-          url: url,
+          url: url, disableRedirects:true,
           method: opts.method,
           headers: opts.headers,
           data: opts.body ? JSON.parse(opts.body) : undefined,
@@ -114,12 +120,16 @@ if (isLocalMode()) {
     } else {
       request = async function (url, opts) {
         const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), READ_TIMEOUT_MS);
+        if (opts.signal?.aborted) throw new Error('任务已取消');
+        const cancel = () => ctrl.abort();
+        opts.signal?.addEventListener('abort', cancel, { once: true });
+        const timer = setTimeout(cancel, READ_TIMEOUT_MS);
         try {
-          const r = await fetch(url, { method: opts.method, headers: opts.headers, body: opts.body, signal: ctrl.signal });
+          const r = await fetch(url, { method:opts.method, headers:opts.headers, body:opts.body, signal:ctrl.signal, redirect:'error', credentials:'omit' });
           return { ok: r.ok, status: r.status, json: function () { return r.json(); }, text: function () { return r.text(); } };
         } finally {
           clearTimeout(timer);
+          opts.signal?.removeEventListener('abort', cancel);
         }
       };
     }
@@ -136,7 +146,6 @@ if (isLocalMode()) {
     // 用原生桥查 images.db 换成 data: URL（app.js 的 hydrateImages），
     // 所以 Service Worker 只在浏览器调试时注册，App 内干脆不注册，省一条 404。
     setBootProgress(96);
-    const inShell = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
     if (!inShell && 'serviceWorker' in navigator) {
       navigator.serviceWorker.register('./sw-local.js', { scope: './' }).catch(function (e) {
         console.warn('SW 注册失败（浏览器模式）：', e.message);
@@ -150,4 +159,6 @@ if (isLocalMode()) {
     console.log('[local-mode] 离线题库就绪');
     return handler;
   })();
+  // 模块并行下载期间先接住早到的拒绝，启动页仍能拿到原始失败状态。
+  window.__LOCAL_API_PROMISE__.catch(()=>{});
 }

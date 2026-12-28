@@ -8,35 +8,14 @@
 // 运行：node --test test-custom-bank-group.mjs
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import net from 'node:net';
+import {startTestServer} from './tools/tests/with-server.mjs';
 
-const PORT = 4800 + Math.floor(Math.random() * 200);
-let server, base;
-const createdBatches = [];
-
+let service, base;
 before(async () => {
-  await new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(PORT, () => { srv.close(resolve); });
-    srv.on('error', reject);
-  });
-  server = spawn(process.execPath, ['server.mjs', String(PORT)], { stdio: 'ignore' });
-  const deadline = Date.now() + 20000;
-  while (Date.now() < deadline) {
-    try { const r = await fetch(`http://localhost:${PORT}/`); if (r.ok) break; } catch {}
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  base = `http://localhost:${PORT}`;
+  service=await startTestServer();
+  base=service.base;
 });
-
-after(async () => {
-  // 清理本次测试创建的批次（级联删题），避免污染真用户库
-  for (const id of createdBatches) {
-    try { await fetch(`${base}/api/custom/batch?id=${id}`, { method: 'DELETE' }); } catch {}
-  }
-  server?.kill();
-});
+after(async () => { await service?.close(); });
 
 const post = (path, body) => fetch(base + path, {
   method: 'POST',
@@ -47,7 +26,6 @@ const post = (path, body) => fetch(base + path, {
 async function importBatch(name, questions) {
   const r = await post('/api/custom/import', { name, questions });
   assert.ok(r.id, `导入失败: ${JSON.stringify(r)}`);
-  createdBatches.push(Number(r.id));
   return r;
 }
 

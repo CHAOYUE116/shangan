@@ -28,6 +28,7 @@ function makeMocks() {
     addRecord: fn('records.addRecord'),
     recent: fn('records.recent'),
     wrong: fn('records.wrong'),
+    archiveWrong: fn('records.archiveWrong'),
     favorites: fn('records.favorites'),
     toggleFavorite: fn('records.toggleFavorite'),
   };

@@ -14,7 +14,7 @@
  *   2) 文章正文 https://hera-webapp.fenbi.com/api/article/detail?id=xxx
  *      → 服务端直出 HTML：正文 + 「模拟演练」几道单选 + 「参考答案：A、A、C」
  *
- * 输出：dist/release/politics.json
+ * 输出待校验文件 out/politics.candidate.json。校验和合并由 politics-daily.mjs 负责。
  *   items[] { id, title, date, summary, text, practice[], url, chars }
  *   practice[] { no, stem, options[], answer }   answer 是 'A'/'B'… 没有就是 ''
  *
@@ -30,11 +30,13 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
-const OUT = path.resolve(ROOT, '..', 'dist', 'release', 'politics.json');
+const OUT = path.resolve(ROOT,'out','politics.candidate.json');
+const SOURCE = path.join(ROOT,'release','politics.json');
 
 const argv = process.argv.slice(2);
 const arg = (n, d = null) => { const i = argv.indexOf('--' + n); return i >= 0 && argv[i + 1] ? argv[i + 1] : d; };
 const LIMIT = Number(arg('limit', 10));
+if(!Number.isInteger(LIMIT)||LIMIT<1||LIMIT>200)throw Error('抓取篇数需在 1 至 200 之间');
 const MERGE = argv.includes('--merge');
 const DRY = argv.includes('--dry');
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36';
@@ -113,7 +115,11 @@ function parsePractice(lines) {
 /* ---------- 单篇 ---------- */
 async function fetchOne(a) {
   const url = a.contentURL || `https://hera-webapp.fenbi.com/api/article/detail?id=${a.id}`;
-  const html = await (await fetch(url, { headers: { 'User-Agent': UA } })).text();
+  const source=new URL(url);
+  if(source.protocol!=='https:' || !(source.hostname==='fenbi.com'||source.hostname.endsWith('.fenbi.com')))throw Error('时政来源无效');
+  const response=await fetch(source,{headers:{'User-Agent':UA},signal:AbortSignal.timeout(20000)});
+  if(!response.ok)throw Error('正文读取失败 '+response.status);
+  const html=await response.text();
   const lines = htmlToLines(html).filter((l) => !DROP.some((re) => re.test(l)));
 
   const cut = lines.indexOf('模拟演练');
@@ -139,7 +145,8 @@ async function fetchOne(a) {
 
 /* ---------- main ---------- */
 console.log('① 拉分组列表…');
-const gr = await fetch(`https://webapi.fenbi.com/doc/api/wwwcms/get/exams_preparation_materials_groups?${Q}`, { headers: { 'User-Agent': UA } });
+const gr = await fetch(`https://webapi.fenbi.com/doc/api/wwwcms/get/exams_preparation_materials_groups?${Q}`, { headers: { 'User-Agent': UA }, signal:AbortSignal.timeout(20000) });
+if(!gr.ok)throw Error('目录读取失败 '+gr.status);
 const gj = await gr.json();
 const group = (gj.datas || []).find((g) => g.id === 12) || (gj.datas || []).find((g) => /时政/.test(g.name));
 if (!group) { console.error('✗ 没找到时政分组'); process.exit(1); }
@@ -162,10 +169,11 @@ for (let i = 0; i < arts.length; i++) {
   await sleep(300);
 }
 
+if(!items.length)throw Error('本次没有成功抓取任何文章，保留旧文件');
 let merged = items;
-if (MERGE && fs.existsSync(OUT)) {
+if (MERGE && fs.existsSync(SOURCE)) {
   try {
-    const old = JSON.parse(fs.readFileSync(OUT, 'utf8'));
+    const old = JSON.parse(fs.readFileSync(SOURCE, 'utf8'));
     const byId = new Map();
     for (const x of old.items || []) byId.set(String(x.id), x);
     for (const x of items) byId.set(String(x.id), x);

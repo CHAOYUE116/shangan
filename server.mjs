@@ -8,21 +8,33 @@
  * 启动：node server.mjs [端口]   （默认 3000）
  */
 import http from 'node:http';
+import {aiUrl, visionAgent, urlMessage, serviceUrl} from './public/lib/endpoints.js';
+import {pictureReference} from './public/lib/image-assets.js';
+import { HOST, serviceAccess, localPath, publicFile, readText } from './lib/dev-service.mjs';
+import {createSqliteRecords} from './lib/record-store.mjs';
+import {createRecordsApi} from './public/local-api.js';
+import {createLocalHandler} from './public/local-handler.js';
+import { withQualityReference } from './lib/source-quality.mjs';
+import { createLocalApi, readQuestionRow, checkAnswer, toQuestion, SOURCE_GROUPS, sourceGroupName, classifySource as classify } from './public/lib/local-queries.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { listAgents, getAgent, updateAgent, getHistory, callAgent, initAiConfig, listUserSkills, addUserSkill, deleteUserSkill } from './lib/ai-agents.mjs';
 import { extractMaterialFromPdf } from './lib/pdf-ocr.mjs';
-import { FENBI_TREE, GONGJI_TREE, ESSAY_TREE, SHENLUN_TREE, ZONGYING_TREE } from './lib/fenbi-tree.mjs';
-import { mapChapterToNode } from './lib/xingce-chapter-map.mjs';
 import { customQuestionHtml, parseImages } from './public/lib/custom-parser.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.argv[2] || process.env.PORT || 3000);
-const DB_FILE = path.join(__dirname, 'tiku.db');
+const checkAccess = serviceAccess(process.env.SHANGAN_LOCAL_PASSWORD);
+const testing=process.argv.includes('--test-in-memory');
+if(testing && (PORT!==0 || !process.send || process.env.AI_CONFIG_DB!==':memory:' || !process.env.SHANGAN_TEST_BANK)) {
+  throw Error('测试服务只能由 tools/tests/with-server.mjs 以独立端口和内存库启动');
+}
+const bankRoot=testing ? process.env.SHANGAN_TEST_BANK : __dirname;
+const DB_FILE = path.join(bankRoot, 'tiku.db');
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const outDir = path.join(__dirname, 'out');
+const outDir = path.join(bankRoot, 'out');
 
 if (!fs.existsSync(DB_FILE)) {
   console.error(`✗ 找不到题库文件: ${DB_FILE}`);
@@ -46,7 +58,7 @@ const db = new DatabaseSync(DB_FILE, { readOnly: true });
 initAiConfig(); // 初始化 ai-config.db（首次自动写入五个 AI 默认配置）
 
 // ---------- 做题记录库（可写 practice.db，独立于只读 tiku.db） ----------
-const PRACTICE_DB = path.join(__dirname, 'practice.db');
+const PRACTICE_DB = testing ? ':memory:' : path.join(__dirname, 'practice.db');
 const pdb = new DatabaseSync(PRACTICE_DB, { timeout: 10000 });
 
 // ---------- 派生索引自检（question_categories / q_materials / q_material_map 存于 practice.db） ----------
@@ -57,7 +69,7 @@ const pdb = new DatabaseSync(PRACTICE_DB, { timeout: 10000 });
     pdb.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name=?").get(t).n > 0;
   const missing = DERIVED.filter((t) => !exists(t));
   if (missing.length > 0) {
-    const IDX_FILE = path.join(__dirname, 'tiku-index.db');
+    const IDX_FILE = path.join(bankRoot, 'tiku-index.db');
     if (!fs.existsSync(IDX_FILE)) {
       console.error(`✗ practice.db 缺少派生索引表（${missing.join(', ')}），且找不到 tiku-index.db。`);
       console.error('  请确认已完整 git clone 本仓库（勿用第三方下载工具），仓库根目录应有 tiku-index.db。');
@@ -165,7 +177,7 @@ pdb.exec(`
   );
 `);
 // 材料库（materials.db：PDF 提取的"材料1..N"分块，独立可写库）
-const MATERIALS_DB = path.join(__dirname, 'materials.db');
+const MATERIALS_DB = path.join(bankRoot, 'materials.db');
 let mdb = null;
 try { if (fs.existsSync(MATERIALS_DB)) mdb = new DatabaseSync(MATERIALS_DB, { readOnly: true }); } catch {}
 // 收藏表（跨设备同步）
@@ -226,6 +238,7 @@ const err = (res, code, msg) => json(res, code, { error: msg });
  *  mode='ocr' 时提示词为作答文字转写，否则为图形/图表转写 */
 async function callVision(apiKey, baseUrl, model, imgs, mode = 'describe') {
   if (!apiKey || !baseUrl) return { error: '未配置 API key/URL' };
+  if(!aiUrl(baseUrl))return {error:urlMessage};
   const url = baseUrl.replace(/\/+$/, '') + '/chat/completions';
   const text = mode === 'ocr'
     ? '这是一张考生手写或打印的答题纸图片。请逐字准确转写图片中的全部作答文字（包括标点、数字、段落换行）。要求：1) 手写潦草处根据上下文合理推断；2) 不要修改、润色或添加任何内容；3) 只输出识别出的原文，不要任何解释或标记。'
@@ -245,7 +258,7 @@ async function callVision(apiKey, baseUrl, model, imgs, mode = 'describe') {
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 90000);
-      const r = await fetch(url, {
+      const r = await fetch(url, {redirect:'error',
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
         body: JSON.stringify(body),
@@ -318,201 +331,56 @@ function withTx(fn) {
   catch (e) { try { pdb.exec('ROLLBACK'); } catch {} throw e; }
 }
 
-function checkAnswer(q, selected) {
-  const opts = JSON.parse(q.options || '[]');
-  const sel = (Array.isArray(selected) ? selected : [selected]).map(Number);
-  const ans = String(q.answer ?? '').trim();
-  // 多选1：JSON 数组（如 "[0,1,3]"；兼容双层 JSON "[[2,3]]"）
-  if (ans.startsWith('[')) {
-    let parsed = JSON.parse(ans);
-    if (Array.isArray(parsed) && parsed.length && Array.isArray(parsed[0])) parsed = parsed[0];
-    const correct = parsed.map(Number);
-    const ok = correct.length === sel.length && correct.every((v) => sel.includes(v));
-    return { ok, correct, selected: sel, correctText: correct.map((i) => opts[i]).filter(Boolean) };
-  }
-  // 多选2：逗号分隔数字（如 "0,2,3"）
-  if (ans && /^[\d,\s]+$/.test(ans) && ans.includes(',')) {
-    const correct = ans.split(',').map(Number);
-    const ok = correct.length === sel.length && correct.every((v) => sel.includes(v));
-    return { ok, correct, selected: sel, correctText: correct.map((i) => opts[i]).filter(Boolean) };
-  }
-  // 判断/无选项题
-  if (!opts.length) {
-    if (!ans) return { ok: null, correct: [], selected: sel, correctText: [] }; // 无答案：不判分
-    const a = Number(ans);
-    return { ok: sel[0] === a, correct: [a], selected: sel, correctText: [sel[0] === a ? '正确' : '错误'] };
-  }
-  // 单选：answerIndex 优先，其次单数字 answer
-  if (q.answerIndex != null && q.answerIndex >= 0) {
-    return { ok: sel[0] === q.answerIndex, correct: [q.answerIndex], selected: sel, correctText: opts[q.answerIndex] ? [opts[q.answerIndex]] : [] };
-  }
-  if (ans && /^\d+$/.test(ans)) {
-    const a = Number(ans);
-    return { ok: sel[0] === a, correct: [a], selected: sel, correctText: opts[a] ? [opts[a]] : [] };
-  }
-  return { ok: null, correct: [], selected: sel, correctText: [] }; // 真正无答案：不判分
-}
-
 // ---------- 预编译查询 ----------
-const qPapersBySubject = db.prepare(
-  "SELECT id, category, name, questionCount, difficulty FROM papers WHERE subjectName = ? ORDER BY category, id DESC"
-);
-const qPapersByCategory = db.prepare(
-  "SELECT id, name, questionCount, difficulty FROM papers WHERE subjectName = ? AND category = ? ORDER BY id DESC"
-);
 const qPaperById = db.prepare(
   "SELECT id, subjectName, category, name, questionCount, difficulty, chapters FROM papers WHERE id = ?"
 );
-const qQuestionsByPaper = db.prepare(
-  "SELECT q.questionId, q.paperId, q.chapter, q.type, q.content, q.contentHtml, q.options, q.answer, q.answerIndex, q.difficulty, q.analysis, q.analysisHtml FROM questions q WHERE q.paperId = ? ORDER BY q.id"
-);
 // 深度解析表（可选：旧库/未导入时不存在）
 const hasDeep = db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type='table' AND name='question_deep'").get().n > 0;
+// 本地和 HTTP 使用同一份按（题号、试卷）定位的单题查询。
+function queryAdapter(database) {
+  return {
+    get: (sql, ...args) => database.prepare(sql).get(...args),
+    all: (sql, ...args) => database.prepare(sql).all(...args),
+  };
+}
+const tikuReader = withQualityReference(queryAdapter(db),path.join(bankRoot,'app-assets','tiku_app.db'));
+const figureFile=path.join(PUBLIC_DIR,'next','image-index.json');
+if(fs.existsSync(figureFile)) {
+  tikuReader.blockedIds ||= new Set();
+  for(const id of JSON.parse(fs.readFileSync(figureFile,'utf8')).blocked||[]) tikuReader.blockedIds.add(id);
+}
+const imageFile=path.join(bankRoot,'app-assets','images.db');
+let formulaReader;
+const sharedQuestions = createLocalApi(tikuReader, queryAdapter(pdb));
+const practiceStore=createSqliteRecords(pdb);
+const recordApi=createRecordsApi(practiceStore,{...tikuReader,...queryAdapter(pdb)});
+const handleRecords=createLocalHandler({query:sharedQuestions,records:recordApi,store:practiceStore});
 const qQuestionById = db.prepare(hasDeep
-  ? `SELECT q.questionId, q.paperId, q.chapter, q.type, q.content, q.contentHtml, q.options, q.answer, q.answerIndex, q.difficulty, q.analysis,
+  ? `SELECT q.questionId, q.paperId, q.chapter, q.type, q.questionType, q.content, q.contentHtml, q.options, q.answer, q.answerIndex, q.difficulty, q.analysis,
             d.kadian, d.ask_model, d.reasoning, d.fastest, d.pitfalls, d.mother
      FROM questions q LEFT JOIN question_deep d ON d.questionId = q.questionId
      WHERE q.questionId = ? LIMIT 1`
   : "SELECT questionId, paperId, chapter, type, content, contentHtml, options, answer, answerIndex, difficulty, analysis, analysisHtml FROM questions WHERE questionId = ? LIMIT 1");
 
-/** 把 question_deep 的列组装成前端用的 deep 对象（没有就返回 null） */
-function deepOf(q) {
-  if (!q || !hasDeep) return null;
-  const { kadian, ask_model, reasoning, fastest, pitfalls, mother } = q;
-  if (!kadian && !reasoning && !mother && !fastest) return null;
-  return { kadian, askModel: ask_model, reasoning, fastest, pitfalls, mother };
-}
-const qChaptersBySubject = db.prepare(
-  "SELECT DISTINCT q.chapter FROM questions q JOIN papers p ON p.id = q.paperId WHERE p.subjectName = ? AND q.chapter != '' ORDER BY q.chapter"
-);
-const qRandomByChapter = db.prepare(
-  "SELECT q.questionId, q.paperId, q.chapter, q.type, q.content, q.contentHtml, q.options, q.answer, q.answerIndex, q.difficulty, q.analysis, q.analysisHtml FROM questions q JOIN papers p ON p.id = q.paperId WHERE p.subjectName = ? AND q.chapter = ? ORDER BY RANDOM() LIMIT ?"
-);
-const qRandomBySubject = db.prepare(
-  "SELECT q.questionId, q.paperId, q.chapter, q.type, q.content, q.contentHtml, q.options, q.answer, q.answerIndex, q.difficulty, q.analysis, q.analysisHtml FROM questions q JOIN papers p ON p.id = q.paperId WHERE p.subjectName = ? ORDER BY RANDOM() LIMIT ?"
-);
-// 真题/模拟题过滤（mock: '0'=真题  '1'=模拟题  undefined=不限）
-function mockCond(mock) {
-  if (mock === '0') return " AND (p.category NOT LIKE '%模拟%' AND p.category NOT LIKE '%模考%')";
-  if (mock === '1') return " AND (p.category LIKE '%模拟%' OR p.category LIKE '%模考%')";
-  return '';
-}
-// ============ 题库精简（2026-08）：只保留近十年试卷（年份取试卷名前缀，如 "2024年..."） ============
-// 无年份名称（如 "天津市2"）substr 得非数字 → 自然排除；按分类刷试卷(/api/papers)不受影响
-const NOW_YEAR = new Date().getFullYear();
-const YEAR_FROM = NOW_YEAR - 18; // 近十八年下限（2026 年即 2008）
-const YEAR_TO = NOW_YEAR + 1; // 覆盖下一年考试（如 2026 年备考 2027 国考）
-// 卷名年份：找第一个 "20" 再取 4 位，兼容「天津市选调2018年…」「2026下半年/2027上半年…」这类
-// 旧的 substr(p.name,1,4) 只认「年份开头」的卷名，会把 1.2 万道题当成无年份丢掉
-const YEAR_OF = "CAST(substr(p.name, MAX(1, instr(p.name, '20')), 4) AS INTEGER)";
-// year: 'all'=不限（自定义刷题可选） | '3'/'5'/'10'=近 N 年 | 缺省=近十年（精简口径）
-function yearCond(year) {
-  if (year === 'all' || year == null || year === '') return '';
-  const y = parseInt(year, 10);
-  const n = Number.isInteger(y) && y >= 3 ? y : 10;
-  return ` AND ${YEAR_OF} BETWEEN ${NOW_YEAR - n + 1} AND ${NOW_YEAR}`;
-}
-// 难度过滤（自定义刷题/组卷共用口径，粉笔 difficulty 1-9）：random/缺省不限难度（含未标注）
-function diffCond(difficulty) {
-  if (difficulty === 'random' || difficulty == null || difficulty === '') return '';
-  const d = XINGCE_DIFFICULTY[difficulty];
-  if (!d) return '';
-  return ` AND q.difficulty BETWEEN ${d.min} AND ${d.max}`;
-}
-// 模块两级分组（粉笔风格：大模块 → 子模块）
-const MODULE_GROUPS = [
-  { name: '言语理解与表达', keys: ['言语', '选词填空', '实词填空', '阅读理解', '段落阅读', '语句表达', '逻辑填空'] },
-  { name: '判断推理', keys: ['判断', '图形', '定义判断', '类比', '逻辑', '演绎', '推理'] },
-  { name: '数量关系', keys: ['数量关系', '数学运算', '数字推理', '数理能力', '计算'] },
-  { name: '资料分析', keys: ['资料', '综合分析'] },
-  { name: '常识判断', keys: ['常识', '公共基础', '法律', '科学', '政治理论', '时政'] },
-];
-function groupChapter(name) {
-  for (const g of MODULE_GROUPS) if (g.keys.some((k) => name.includes(k))) return g.name;
-  return '其他';
-}
-// 中模块（粉笔标准知识点大类）关键词映射：chapter → 中模块
-const SUB_KEYWORDS = [
-  { name: '图形推理', keys: ['图形'] },
-  { name: '定义判断', keys: ['定义'] },
-  { name: '类比推理', keys: ['类比'] },
-  { name: '逻辑判断', keys: ['逻辑', '演绎'] },
-  { name: '事件排序', keys: ['事件排序'] },
-  { name: '逻辑填空', keys: ['选词', '实词', '成语', '逻辑填空', '词语'] },
-  { name: '片段阅读', keys: ['片段', '阅读理解', '段落阅读', '主旨', '意图', '阅读'] },
-  { name: '语句表达', keys: ['语句', '表达'] },
-  { name: '数学运算', keys: ['数学运算', '运算', '数量关系（数学'] },
-  { name: '数字推理', keys: ['数字推理', '数量关系（数字'] },
-  { name: '资料分析', keys: ['资料', '综合'] },
-  { name: '政治', keys: ['政治', '时政'] },
-  { name: '经济', keys: ['经济'] },
-  { name: '法律', keys: ['法律', '法规'] },
-  { name: '人文历史', keys: ['人文', '历史', '文学', '文化'] },
-  { name: '科技常识', keys: ['科技', '科学'] },
-  { name: '常识综合', keys: ['常识', '公共基础', '基本常识', '国情', '地理', '生活'] },
-  { name: '言语综合', keys: ['言语'] },
-  { name: '判断综合', keys: ['判断', '推理'] },
-  { name: '数量综合', keys: ['数量', '数理', '计算'] },
-];
-function mapChapterSub(name) {
-  for (const s of SUB_KEYWORDS) if (s.keys.some((k) => name.includes(k))) return s.name;
-  return '综合';
-}
-
-// ============ 主观题树（ESSAY_TREE）章节映射：事业编章节 → 树节点 ============
-// 返回 { group, sub } 或 null（客观题型 → 归"客观题"大模块）
-function mapEssayChapterToNode(ch) {
-  // 案例分析题
-  if (/(案例分析|材料分析|综合题|综合分析|材料题|简答|论述)/.test(ch)) return { group: '案例分析题', sub: '全部' };
-  // 实务处理题
-  if (/(情景模拟|实务处理|应急|沟通)/.test(ch)) return { group: '实务处理题', sub: '全部' };
-  // 公文写作题
-  if (/(公文|应用文|写作|改错|评改|文稿)/.test(ch)) return { group: '公文写作题', sub: '全部' };
-  return null; // 客观题型（单选/判断/多选等）→ 归"客观题"组
-}
-/** 客观题题型归类（事业编）：章节名 → 题型组 */
-function essayObjectiveGroup(ch) {
-  if (/(单项选择|单选题|单选)/.test(ch)) return '单选';
-  if (/(多项选择|多选题|多选)/.test(ch)) return '多选';
-  if (/(判断)/.test(ch)) return '判断';
-  if (/(不定项)/.test(ch)) return '不定项';
-  if (/(填空)/.test(ch)) return '填空';
-  return '其他';
-}
-
-// ============ 错题本/收藏/笔记 来源归类（2026-08-22，与 lib/local-queries.mjs classifySource 同构，双端同步维护） ============
-// 归档维度：groupKey=大模块（科目），subKey=子模块（章节树大模块 / 自定义题不分子模块 / ''=未分类）
-const SOURCE_GROUPS = [
-  { key: '公务员·行测', name: '行测' },
-  { key: '事业编·职测', name: '职测' },
-  { key: '公务员·申论', name: '申论' },
-  { key: '事业编·综应', name: '综应' },
-  { key: 'custom', name: '自定义题库' },
-  { key: '', name: '未分类' },
-];
-function sourceGroupName(key) {
-  return (SOURCE_GROUPS.find((g) => g.key === key) || SOURCE_GROUPS[SOURCE_GROUPS.length - 1]).name;
-}
-/** 题目来源分类：custom- 前缀 → 自定义题库；内置题 → 按科目章节目录映射到章节树大模块；查不到 → 未分类 */
 function classifySource(questionId) {
-  const id = String(questionId || '');
-  if (id.startsWith('custom-')) return { groupKey: 'custom', groupName: sourceGroupName('custom'), subKey: '', subName: '', paperId: null };
-  const q = qQuestionById.get(id);
-  if (!q) return { groupKey: '', groupName: sourceGroupName(''), subKey: '', subName: '', paperId: null };
-  const p = qPaperById.get(q.paperId);
-  const subject = p ? (p.subjectName || '') : '';
-  let sub = '';
-  if (subject === '公务员·行测' || subject === '事业编·职测') {
-    const node = mapChapterToNode(q.chapter);
-    if (node) sub = node.group;
-  } else if (subject === '公务员·申论' || subject === '事业编·综应') {
-    const node = mapEssayChapterToNode(q.chapter);
-    if (node) sub = node.group;
-    else if (essayObjectiveGroup(q.chapter) !== '其他') sub = '客观题';
-  }
-  return { groupKey: subject, groupName: sourceGroupName(subject), subKey: sub, subName: sub, paperId: q.paperId ?? null };
+  return classify(questionId,{question(id) {
+    const row=qQuestionById.get(id);
+    return row ? {...row,subjectName:qPaperById.get(row.paperId)?.subjectName} : null;
+  }});
 }
-/** 分组总览组装：固定 5 大模块（空计数也返回）+ 未分类（仅 >0 时）；rows=[{g,s,c}] */
+
+function completedIds(subject) {
+  const done=new Map();
+  const query='SELECT DISTINCT subject,question_id FROM practice_records WHERE is_correct IS NOT NULL';
+  const rows=subject ? pdb.prepare(query+' AND subject=?').iterate(subject) : pdb.prepare(query).iterate();
+  for(const r of rows) {
+    if(!done.has(r.subject)) done.set(r.subject,new Set());
+    done.get(r.subject).add(Number(r.question_id));
+  }
+  return done;
+}
+
 function buildSourceGroups(rows) {
   const totals = new Map();
   const subs = new Map();
@@ -532,793 +400,6 @@ function buildSourceGroups(rows) {
   if (unclassified > 0) list.push({ key: '', name: '未分类', count: unclassified, subs: [] });
   return list;
 }
-/** 随机出题（支持真题/模拟题过滤；chapters 为数组时可多章节混出；year: 'all'|'3'|'5'|'10'，缺省近十年；difficulty: 'easy'|'balanced'|'hard'|'random'）
- *  注意：题库删除后 id 有空洞，单点取样会落空 → 多轮取样 + 顺序补取，凑够 n 道
- *  去重：同一 questionId 可能出现在多套卷（联考卷共享），按 questionId 去重保证按题刷题不重复 */
-function randomQuestions(subject, chapters, n, mock, year, difficulty) {
-  const cond = mockCond(mock) + yearCond(year === undefined ? '10' : year) + diffCond(difficulty);
-  const chList = Array.isArray(chapters) ? chapters.filter(Boolean) : (chapters ? [chapters] : []);
-  const chCond = chList.length ? `AND q.chapter IN (${chList.map(() => '?').join(',')}) ` : '';
-  const where = `p.subjectName = ? ${chCond}${cond}`;
-  const params = [...(chList.length ? [subject, ...chList] : [subject])];
-  const maxId = db.prepare('SELECT COALESCE(MAX(id), 0) m FROM questions').get().m;
-  const seenQid = new Set();
-  const picks = []; // 已入选的 q.id（questionId 唯一）
-  const tryAdd = (rows) => {
-    for (const r of rows) {
-      if (!seenQid.has(r.questionId)) { seenQid.add(r.questionId); picks.push(r.id); }
-    }
-  };
-  for (let attempt = 0; attempt < 20 && picks.length < n; attempt++) {
-    const start = Math.floor(Math.random() * Math.max(maxId, 1));
-    const need = Math.max(n - picks.length, 1) * 8;
-    const cand = db.prepare(
-      `SELECT q.id, q.questionId FROM questions q JOIN papers p ON p.id = q.paperId WHERE ${where} AND q.id >= ? ORDER BY q.id LIMIT ?`
-    ).all(...params, start, need);
-    if (!cand.length && attempt === 0) {
-      // 兜底：直接顺序取（表可能极小或全被过滤）
-      const all = db.prepare(
-        `SELECT q.id, q.questionId FROM questions q JOIN papers p ON p.id = q.paperId WHERE ${where} LIMIT ?`
-      ).all(...params, n * 4);
-      tryAdd(all);
-      break;
-    }
-    tryAdd(cand);
-  }
-  if (picks.length < n) {
-    // 兜底 2：窗口抽样仍不足（职测等 id 聚集/低密度科目）→ 全量随机一次
-    const all = db.prepare(
-      `SELECT q.id, q.questionId FROM questions q JOIN papers p ON p.id = q.paperId WHERE ${where} ORDER BY RANDOM() LIMIT ?`
-    ).all(...params, n * 4);
-    tryAdd(all);
-  }
-  if (!picks.length) return [];
-  // 打乱顺序取 n
-  for (let i = picks.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [picks[i], picks[j]] = [picks[j], picks[i]];
-  }
-  const sel = picks.slice(0, n);
-  const qs = db.prepare(
-    `SELECT q.questionId, q.paperId, q.chapter, q.type, q.content, q.contentHtml, q.options, q.answer, q.answerIndex, q.difficulty, q.analysis, q.analysisHtml
-     FROM questions q WHERE q.id IN (${sel.map(() => '?').join(',')})`
-  ).all(...sel);
-  // 保持随机顺序
-  return qs.sort(() => Math.random() - 0.5);
-}
-
-const SUBJECTS = ['公务员·行测', '公务员·申论', '事业编'];
-
-/** 组装题目响应（去掉多余字段） */
-function toQuestion(q) {
-  return {
-    id: q.questionId,
-    paperId: q.paperId ?? null,
-    chapter: q.chapter,
-    type: q.type,
-    content: q.content,
-    contentHtml: q.contentHtml,
-    options: JSON.parse(q.options || '[]'),
-    answer: q.answer,
-    answerIndex: q.answerIndex,
-    difficulty: q.difficulty,
-    analysis: q.analysis ?? null,
-    // 解析里的公式图/真图（前端优先用它渲染，没有就退回 analysis 纯文本）
-    analysisHtml: q.analysisHtml ?? null,
-  };
-}
-
-// ---------- 路由 ----------
-// 题组增强：把题目按材料（material_id）归组，返回组信息 + 材料内容
-function enrichGroups(rows, subject, diffFilter) {
-  const qids = rows.map((r) => r.id ?? r.questionId);
-  let dropped = null; // 难度过滤时被整组剔除的题
-  let maps = [];
-  if (qids.length) {
-    maps = pdb.prepare(`SELECT question_id, material_id FROM q_material_map WHERE subject = ? AND question_id IN (${qids.map(() => '?').join(',')})`).all(subject, ...qids);
-  }
-  const gidOf = new Map(maps.filter((m) => m.material_id != null).map((m) => [m.question_id, m.material_id]));
-  const gids = [...new Set(gidOf.values())];
-  // 组内全部题（同 material_id）；difficulty 过滤（自定义刷题）时整组必须全部满足，否则整组剔除
-  const groupMembers = new Map(); // material_id -> [question_id...]
-  if (gids.length) {
-    const mem = pdb.prepare(`SELECT question_id, material_id FROM q_material_map WHERE subject = ? AND material_id IN (${gids.map(() => '?').join(',')})`).all(subject, ...gids);
-    for (const m of mem) {
-      if (!groupMembers.has(m.material_id)) groupMembers.set(m.material_id, []);
-      groupMembers.get(m.material_id).push(m.question_id);
-    }
-    if (diffFilter) {
-      const allIds = [...new Set([...qids, ...[...groupMembers.values()].flat()])];
-      const diffs = new Map(db.prepare(`SELECT questionId, difficulty FROM questions WHERE questionId IN (${allIds.map(() => '?').join(',')})`).all(...allIds).map((q) => [q.questionId, q.difficulty]));
-      const bad = new Set(); // 不满足难度的题
-      for (const [gid, members] of groupMembers) {
-        const ok = members.every((mid) => {
-          const d = diffs.get(mid);
-          return d != null && d >= diffFilter.min && d <= diffFilter.max;
-        });
-      if (!ok) { bad.add(gid); for (const mid of members) bad.add(mid); }
-      }
-      dropped = bad;
-      for (const mid of bad) gidOf.delete(mid);
-      for (const gid of bad) if (groupMembers.has(gid)) groupMembers.delete(gid);
-    }
-  }
-  // gidOf 覆盖组内全部题（含补充题）
-  for (const [gid, members] of groupMembers) {
-    for (const mid of members) gidOf.set(mid, gid);
-  }
-  const materials = new Map(); // material_id -> content
-  if (gids.length) {
-    const ms = pdb.prepare(`SELECT material_id, content FROM q_materials WHERE subject = ? AND material_id IN (${gids.map(() => '?').join(',')})`).all(subject, ...gids);
-    for (const m of ms) materials.set(m.material_id, m.content);
-  }
-  // 汇总所有需要详情的题（原 rows + 组内补充题）
-  const allIds = [...new Set([...qids, ...[...groupMembers.values()].flat()])];
-  let qs = [];
-  if (allIds.length) {
-    qs = db.prepare(`SELECT q.questionId, q.paperId, q.chapter, q.type, q.content, q.contentHtml, q.options, q.answer, q.answerIndex, q.difficulty, q.analysis, q.analysisHtml FROM questions q WHERE q.questionId IN (${allIds.map(() => '?').join(',')}) GROUP BY q.questionId`).all(...allIds);
-  }
-  // 卷内顺序：按 paperId + id（导入顺序）
-  const orderOf = new Map(qs.map((q) => [q.questionId, q.id]));
-  const byId = new Map(qs.map((q) => [q.questionId, q]));
-  const out = [];
-  for (const q of qs) {
-    if (dropped?.has(q.questionId)) continue; // 难度过滤：整组剔除的题不输出
-    const gid = gidOf.get(q.questionId);
-    const o = byId.get(q.questionId);
-    let gi = 0, gt = 1, mat = null;
-    if (gid != null) {
-      const members = (groupMembers.get(gid) || []).sort((a, b) => (orderOf.get(a) || 0) - (orderOf.get(b) || 0));
-      gi = members.indexOf(q.questionId);
-      gt = members.length;
-      mat = materials.get(gid) || null;
-    }
-    out.push({ ...toQuestion(q), groupId: gid ?? null, groupIndex: gi, groupTotal: gt, material: mat });
-  }
-  // 按原顺序 + 组聚合排序：同组相邻
-  const pos = new Map(qids.map((id, i) => [id, i]));
-  // 排序规则：同一组内按卷序；组与组/组与单题之间按各自首题（或自身）在原列表位置——
-  // 保证材料组连续，但不再把组题无条件前置（组卷时模块内子题型顺序由 subIdx 控制）
-  const firstPosOf = (gid) => Math.min(...qs.filter((q) => gidOf.get(q.questionId) === gid).map((q) => pos.get(q.questionId) ?? 99));
-  out.sort((a, b) => {
-    const ga = a.groupId, gb = b.groupId;
-    if (ga != null && gb != null && ga === gb) return a.groupIndex - b.groupIndex;
-    if (ga != null && gb != null) return firstPosOf(ga) - firstPosOf(gb);
-    if (ga != null) return firstPosOf(ga) - (pos.get(b.id) ?? 99);
-    if (gb != null) return (pos.get(a.id) ?? 99) - firstPosOf(gb);
-    return (pos.get(a.id) ?? 99) - (pos.get(b.id) ?? 99);
-  });
-  return out;
-}
-
-// ============ 随机练习题量规则（2026-08 用户要求）============
-// 行测/职测随机练习固定 15 题；言语理解与表达/判断推理/资料分析（材料组题）放宽到 15-20 封顶；
-// 申论/综应（主观题难）固定 2 题。max 用于材料组扩充后的封顶裁剪。
-const MATERIAL_GROUPS = ['言语理解与表达', '判断推理', '资料分析'];
-function practiceMax(subject, group, chList) {
-  if (subject === '公务员·申论' || subject === '事业编·综应') return 2;
-  const names = [group, ...(chList || [])].filter(Boolean);
-  for (const name of names) {
-    const node = mapChapterToNode(name); // 章节/节点名 → 模块（group）
-    const label = node ? node.group : name;
-    if (MATERIAL_GROUPS.includes(label)) return 20;
-  }
-  return 15;
-}
-/** 材料组扩充后的封顶裁剪：优先移除尾部非组题（保持材料组完整），仍超则整组移除；
- *  裁剪后不足 max（如申论/综应 n=2 抽中同一大材料组、全科目抽中多组）→ 按原顺序补足到 max，
- *  保证"固定 N 题"规则兑现（组完整性让步于题量） */
-function trimToMax(rows, max) {
-  if (!rows || rows.length <= max) return rows;
-  const out = rows.slice();
-  for (let i = out.length - 1; i >= 0 && out.length > max; i--) {
-    if (out[i].groupId == null) out.splice(i, 1);
-  }
-  if (out.length > max) {
-    const gids = [...new Set(out.map((r) => r.groupId).filter((g) => g != null))].reverse();
-    for (const gid of gids) {
-      if (out.length <= max) break;
-      for (let i = out.length - 1; i >= 0; i--) {
-        if (out[i].groupId === gid) out.splice(i, 1);
-      }
-    }
-  }
-  if (out.length < max) {
-    for (const r of rows) {
-      if (out.length >= Math.min(max, rows.length)) break;
-      if (!out.includes(r)) out.push(r);
-    }
-  }
-  return out.slice(0, max);
-}
-
-// 行测考情基准（2025/2026 国考）：市地级/执法 130 题、副省 135 题，120 分钟，满分 100；
-// 官方模块序：政治理论→常识判断→言语理解与表达→数量关系→判断推理→资料分析（副省数量 15 题）。
-// score 为机构通行单题分值估算（官方不公布单题分值）；subs 为子知识点配额（对应粉笔分类索引）。
-const XINGCE_TEMPLATE = [
-  { name: '政治理论', count: 20, score: 0.5, tint: 'tint-red', subs: [['新思想', 10], ['时事政治', 6], ['马克思主义', 2], ['毛中特', 2]] },
-  { name: '常识判断', count: 15, score: 0.5, tint: 'tint-amber', subs: [['人文常识', 6], ['法律常识', 3], ['科技常识', 3], ['地理国情', 2], ['经济常识', 1]] },
-  { name: '言语理解与表达', count: 30, score: 0.8, tint: 'tint-blue', subs: [['片段阅读', 12], ['逻辑填空', 10], ['语句表达', 8]] },
-  { name: '数量关系', count: 10, score: 0.8, tint: 'tint-orange', subs: [['数学运算', 10]] },
-  { name: '判断推理', count: 35, score: 0.8, tint: 'tint-violet', subs: [['图形推理', 9], ['定义判断', 9], ['类比推理', 9], ['逻辑判断', 8]] },
-  { name: '资料分析', count: 20, score: 1.0, tint: 'tint-green', subs: [['综合', 7], ['增长', 6], ['比重', 3], ['平均数', 3], ['倍数', 1]] },
-];
-const XINGCE_TOTAL = 130;      // 模板基准题量（市地级）
-const XINGCE_MINUTES = 120;    // 官方考试时长（分钟）
-
-/**
- * 超量裁剪：资料分析等材料题为整组抽取（每组固定 5 题），当配额非 5 的倍数（weak 加权 / 模块白名单 / 子题配额取整后）
- * 实际题数会超过目标 count 1~4 题。策略：优先裁非材料组单题（保持材料组完整与模块序），单题不足时再裁各组组尾题。
- * 返回裁剪后的数组；同时回写 sourceCounts（按 q.paperId 归源，键不存在则跳过）。
- */
-function trimToCount(list, count, sourceCounts) {
-  if (list.length <= count) return list;
-  let over = list.length - count;
-  const srcIdOf = (q) => {
-    try { return sourceIdOfCategory(paperCategoryOf(q.paperId)); } catch { return null; }
-  };
-  // 第一轮：非材料组单题，从尾部裁
-  for (let i = list.length - 1; i >= 0 && over > 0; i--) {
-    if (list[i].groupId != null) continue;
-    const sid = srcIdOf(list[i]);
-    if (sourceCounts && sid != null && sourceCounts[sid] != null) sourceCounts[sid] = Math.max(0, sourceCounts[sid] - 1);
-    list.splice(i, 1);
-    over--;
-  }
-  // 第二轮：材料组组尾题（每组裁最后 1 题，保持组首题与组内顺序）
-  for (let i = list.length - 1; i >= 0 && over > 0; i--) {
-    if (list[i].groupId == null) continue;
-    if (i > 0 && list[i - 1].groupId === list[i].groupId) continue; // 非组尾
-    const sid = srcIdOf(list[i]);
-    if (sourceCounts && sid != null && sourceCounts[sid] != null) sourceCounts[sid] = Math.max(0, sourceCounts[sid] - 1);
-    list.splice(i, 1);
-    over--;
-  }
-  return list;
-}
-const XINGCE_DIFFICULTY = {    // 难度档位（粉笔 difficulty 1-9）
-  easy: { min: 1, max: 3 },
-  balanced: { min: 3, max: 6 },
-  hard: { min: 5, max: 9 },    // 原 6-9：偏难题少（行测仅 6302 题）易"题库资源有限"→ 下调到 5-9（53383 题）
-  random: { min: 1, max: 9 },  // 随机：不限难度（含未标注难度）
-};
-// 四个题库源（按卷型来源划分，保证题目来源多样；category 取值来自 tiku.papers）
-const PAPER_SOURCES = [
-  { id: 'tikuA', label: '国考', cond: "p.category LIKE '%国考%'" },
-  { id: 'tikuB', label: '联考省考', cond: "p.category IN ('黑龙江','吉林','湖北','新疆','江西','河南','天津','重庆','福建','安徽','云南','河北','山西','广西','青海','陕西','贵州','湖南','辽宁','甘肃','海南','内蒙古','宁夏','西藏','四川')" },
-  { id: 'tikuC', label: '独立命题', cond: "p.category IN ('江苏','浙江','广东','山东','北京','上海','深圳市考','广州市考')" },
-  { id: 'tikuD', label: '选调/其他', cond: "p.category IN ('选调','政法干警')" },
-];
-const XINGCE_GROUP_SIZE = 5;   // 资料分析标准材料组题数
-// 卷型分类 → 源 id（与 PAPER_SOURCES.cond 对应；JS 侧用于组内题归属）
-const LIAOKAO_SET = new Set(['黑龙江', '吉林', '湖北', '新疆', '江西', '河南', '天津', '重庆', '福建', '安徽', '云南', '河北', '山西', '广西', '青海', '陕西', '贵州', '湖南', '辽宁', '甘肃', '海南', '内蒙古', '宁夏', '西藏', '四川']);
-const DULI_SET = new Set(['江苏', '浙江', '广东', '山东', '北京', '上海', '深圳市考', '广州市考']);
-function sourceIdOfCategory(cat) {
-  if (!cat) return null;
-  if (String(cat).includes('国考')) return 'tikuA';
-  if (LIAOKAO_SET.has(cat)) return 'tikuB';
-  if (DULI_SET.has(cat)) return 'tikuC';
-  if (cat === '选调' || cat === '政法干警') return 'tikuD'; // 与 srcMatch tikuD 精确匹配对齐
-  return null;
-}
-function paperCategoryOf(qid) {
-  // 由 getPaperPool().paperCat（全量内存索引）取代逐题 SQL 缓存；查不到时回退单查（理论仅未入库残留）
-  const c = getPaperPool().paperCat.get(qid);
-  if (c !== undefined) return c;
-  const row = db.prepare('SELECT p.category FROM questions q JOIN papers p ON p.id = q.paperId WHERE q.questionId = ?').get(qid);
-  return row?.category ?? null;
-}
-
-/** 按权重比例分配整数配额（largest remainder，保证总和 === total；weights 全 0 时全 0） */
-function allocateQuota(weights, total) {
-  const sum = weights.reduce((a, b) => a + b, 0);
-  if (sum <= 0 || total <= 0) return weights.map(() => 0);
-  const floors = weights.map((w) => Math.floor((w * total) / sum));
-  const rest = weights.map((w, i) => [i, (w * total) / sum - floors[i]]);
-  rest.sort((a, b) => b[1] - a[1]);
-  let remain = total - floors.reduce((a, b) => a + b, 0);
-  for (const [i] of rest) {
-    if (remain <= 0) break;
-    floors[i] += 1;
-    remain -= 1;
-  }
-  return floors;
-}
-
-// ============ 智能组卷内存抽题池 ============
-// 只读题库（question_categories / q_material_map / questions / papers）静态索引一次性载入内存。
-// 抽题、组题全部改为内存过滤 + Fisher-Yates 洗牌，不再执行 ORDER BY RANDOM()：
-// 该写法在 SQLite 中强制全量物化 + 全表排序（且 NOT EXISTS 相关子查询逐行扫描），实测单次 ~560ms，
-// 默认行测组卷约 44 次调用 → 总耗时 4-8 秒。题库运行时不变，载入一次后长期有效（与 chapterCache 同哲学）。
-let paperPool = null;
-function getPaperPool() {
-  if (paperPool) return paperPool;
-  const t0 = performance.now();
-  const byKey = new Map();       // `${subject}|${category}|${sub}` → 行（含 diff/type/pcat/psub/chapter）
-  const groups = new Map();      // material_id → { subject, members[] }（members 按卷序 q.id 升序）
-  const materialSetBySubject = new Map(); // subject → Set<question_id>（材料组题，抽单题时排除）
-  const paperCat = new Map();    // question_id → papers.category
-  for (const r of pdb.prepare(`
-    SELECT qc.subject subj, qc.category cat, qc.sub sub, qc.question_id qid,
-           q.difficulty diff, q.type type, p.category pcat, p.subjectName psub, q.chapter chapter
-    FROM question_categories qc
-    JOIN tiku.questions q ON q.questionId = qc.question_id
-    JOIN tiku.papers p ON p.id = q.paperId AND ${YEAR_OF} BETWEEN ${YEAR_FROM} AND ${YEAR_TO}
-  `).all()) {
-    const key = `${r.subj}|${r.cat}|${r.sub}`;
-    let arr = byKey.get(key);
-    if (!arr) { arr = []; byKey.set(key, arr); }
-    arr.push(r);
-  }
-  for (const r of pdb.prepare(`
-    SELECT mm.subject msub, mm.material_id gid, mm.question_id qid,
-           q.difficulty diff, q.type type, p.category pcat, p.subjectName psub, q.chapter chapter, q.id seq
-    FROM q_material_map mm
-    JOIN tiku.questions q ON q.questionId = mm.question_id
-    JOIN tiku.papers p ON p.id = q.paperId AND ${YEAR_OF} BETWEEN ${YEAR_FROM} AND ${YEAR_TO}
-    WHERE mm.material_id IS NOT NULL
-    ORDER BY q.id
-  `).all()) {
-    let g = groups.get(r.gid);
-    if (!g) { g = { subject: r.msub, members: [] }; groups.set(r.gid, g); }
-    g.members.push(r);
-    let s = materialSetBySubject.get(r.msub);
-    if (!s) { s = new Set(); materialSetBySubject.set(r.msub, s); }
-    s.add(r.qid);
-  }
-  for (const r of db.prepare(`
-    SELECT q.questionId qid, p.category pcat FROM questions q JOIN papers p ON p.id = q.paperId
-  `).all()) paperCat.set(r.qid, r.pcat);
-  paperPool = { byKey, groups, materialSetBySubject, paperCat };
-  console.log(`[组卷池] 内存抽题池就绪: ${byKey.size} 分类 / ${groups.size} 材料组 / ${paperCat.size} 题卷源（${(performance.now() - t0).toFixed(0)}ms）`);
-  return paperPool;
-}
-// 启动后异步预热，避免首个组卷请求等待载入
-setImmediate(() => { try { getPaperPool(); } catch (e) { console.error('[组卷池] 预热失败:', e.message); } });
-
-/** 题库源匹配（等价于 PAPER_SOURCES / ZHI_CE_SOURCES 的 cond SQL 语义；无 id 的兜底调用恒全匹配） */
-function srcMatch(pcat, srcId) {
-  switch (srcId) {
-    case 'tikuA': return String(pcat).includes('国考');
-    case 'tikuB': return LIAOKAO_SET.has(pcat);
-    case 'tikuC': return DULI_SET.has(pcat);
-    case 'tikuD': return pcat === '选调' || pcat === '政法干警'; // 与原 cond IN ('选调','政法干警') 精确匹配
-    case 'zcA': return pcat === '联考A类';
-    case 'zcB': return pcat === '联考B类';
-    case 'zcC': return pcat === '联考C类';
-    case 'sd': return pcat === '山东';
-    default: return true; // 'any' / 无 id（cond='1=1'）
-  }
-}
-
-/** 已做题 question_id 集合（动态数据：每次组卷实时查 practice_records，绝不缓存） */
-function practiceDoneQids() {
-  return new Set(pdb.prepare('SELECT question_id FROM practice_records').all().map((r) => r.question_id));
-}
-
-/** 单题抽题：分类索引 × 源 × 难度 × 题型（避开材料组题；weak 时未做题优先）
- *  内存版：题库静态索引已在 getPaperPool 载入，过滤 + Fisher-Yates 洗牌，O(候选数) 无 SQL */
-function pickSingle(subject, category, sub, src, difficulty, types, quota, weak, skipDup) {
-  if (quota <= 0) return [];
-  const pool = getPaperPool();
-  const rows = pool.byKey.get(`${subject}|${category}|${sub}`);
-  if (!rows || !rows.length) return [];
-  const diffMin = difficulty.min, diffMax = difficulty.max;
-  const typeSet = types && types.length ? new Set(types) : null;
-  const srcId = src?.id;
-  const materialSet = pool.materialSetBySubject.get(subject);
-  const cand = [];
-  const diffAll = diffMin === 1 && diffMax === 9; // 随机档：未标注难度也纳入
-  for (const r of rows) {
-    if (r.diff == null) { if (!diffAll) continue; }
-    else if (r.diff < diffMin || r.diff > diffMax) continue;
-    if (r.psub !== subject) continue;
-    if (typeSet && !typeSet.has(r.type)) continue;
-    if (!srcMatch(r.pcat, srcId)) continue;
-    if (materialSet && materialSet.has(r.qid)) continue;
-    cand.push(r.qid);
-  }
-  // Fisher-Yates 洗牌（等价 ORDER BY RANDOM()，无 SQL 物化开销）
-  for (let i = cand.length - 1; i > 0; i--) {
-    const j = (Math.random() * (i + 1)) | 0;
-    [cand[i], cand[j]] = [cand[j], cand[i]];
-  }
-  const out = [];
-  const take = (list) => {
-    for (const qid of list) {
-      if (out.length >= quota) break;
-      if (!skipDup.has(qid)) { skipDup.add(qid); out.push(qid); }
-    }
-  };
-  if (weak) {
-    // 未做优先；不足回退到全量（已做题也纳入）——等价原 SQL 的 weak 回退
-    const done = practiceDoneQids();
-    take(cand.filter((qid) => !done.has(qid)));
-    if (out.length < quota) take(cand);
-  } else {
-    take(cand);
-  }
-  return out;
-}
-
-/** 材料组抽题（资料分析：整组入卷；逻辑判断一拖五：单组 + 单题补齐）
- *  chapterLike 可为字符串或数组（职测 B/C 类资料组在"数量分析"章节下，需多章节匹配） */
-function pickGroups(subject, src, difficulty, types, needGroups, skipDup, chapterLike, minSize, maxSize) {
-  if (needGroups <= 0) return [];
-  const likes = (Array.isArray(chapterLike) ? chapterLike : [chapterLike]).map((l) => l.slice(1, -1)); // '%资料%' → '资料'
-  const pool = getPaperPool();
-  const diffMin = difficulty.min, diffMax = difficulty.max;
-  const typeSet = types && types.length ? new Set(types) : null;
-  const srcId = src?.id;
-  const cand = [];
-  for (const [gid, g] of pool.groups) {
-    if (g.subject !== subject) continue;
-    let n = 0;
-    for (const r of g.members) {
-      if (r.diff == null || r.diff < diffMin || r.diff > diffMax) continue;
-      if (r.psub !== subject) continue;
-      if (typeSet && !typeSet.has(r.type)) continue;
-      if (!srcMatch(r.pcat, srcId)) continue;
-      if (!likes.some((l) => r.chapter && r.chapter.includes(l))) continue;
-      n++;
-    }
-    if (n >= minSize && n <= maxSize) cand.push(gid);
-  }
-  for (let i = cand.length - 1; i > 0; i--) {
-    const j = (Math.random() * (i + 1)) | 0;
-    [cand[i], cand[j]] = [cand[j], cand[i]];
-  }
-  const out = [];
-  for (const gid of cand) {
-    if (out.length >= needGroups) break;
-    if (!skipDup.has(gid)) { skipDup.add(gid); out.push(gid); }
-  }
-  return out;
-}
-
-/** 取一组材料题的全部 question_id（组内按卷序） */
-function groupQuestionIds(subject, gid) {
-  const g = getPaperPool().groups.get(gid);
-  if (!g || g.subject !== subject) return [];
-  return g.members.map((r) => r.qid);
-}
-
-/** 生成智能组卷（行测）：官方模块配额 × 四源并发 → 聚合去重 → 材料整组 → 官方模块序连排 */
-async function buildXingcePaper(opts) {
-  const subject = '公务员·行测';
-  const count = Math.max(1, Math.min(130, Number(opts.count) || 20));
-  const difficulty = (typeof opts.difficulty === 'string' && XINGCE_DIFFICULTY[opts.difficulty])
-    ? XINGCE_DIFFICULTY[opts.difficulty]
-    : { min: Number(opts.difficulty?.min) || 3, max: Number(opts.difficulty?.max) || 6 };
-  const types = Array.isArray(opts.types) && opts.types.length ? opts.types.map(Number).filter((t) => t > 0) : [1];
-  const weakSet = new Set(Array.isArray(opts.weak) ? opts.weak : []);
-  // 模块白名单（无效名忽略；空 = 全模块）
-  let modules = XINGCE_TEMPLATE.map((m) => ({ ...m }));
-  if (Array.isArray(opts.chapters) && opts.chapters.length) {
-    const want = new Set(opts.chapters);
-    modules = modules.filter((m) => want.has(m.name));
-  }
-  // 模块配额（largest remainder）；weak 模块 +30%
-  let quota = allocateQuota(modules.map((m) => m.count), count);
-  if (weakSet.size) {
-    const boosted = modules.map((m, i) => (weakSet.has(m.name) ? Math.round(quota[i] * 1.3) : quota[i]));
-    let total = boosted.reduce((a, b) => a + b, 0);
-    let guard = 0;
-    while (total !== count && guard++ < 1000) {
-      if (total > count) {
-        // 从最大的非 weak 模块扣 1
-        let best = -1, bestV = 0;
-        boosted.forEach((v, i) => { if (!weakSet.has(modules[i].name) && v > bestV) { bestV = v; best = i; } });
-        if (best < 0) best = boosted.indexOf(Math.max(...boosted));
-        boosted[best] = Math.max(0, boosted[best] - 1);
-        total -= 1;
-      } else {
-        let best = -1, bestV = 0;
-        boosted.forEach((v, i) => { if (weakSet.has(modules[i].name) && v > bestV) { bestV = v; best = i; } });
-        if (best < 0) best = boosted.indexOf(Math.max(...boosted));
-        boosted[best] += 1;
-        total += 1;
-      }
-    }
-    quota = boosted;
-  }
-  modules = modules.map((m, i) => ({ ...m, quota: quota[i] })).filter((m) => m.quota > 0);
-  // 源启用与权重（perSource: {id:false} 禁用；{id:{weight:n}} 调权）
-  const activeSources = PAPER_SOURCES.filter((s) => {
-    const ps = opts.perSource?.[s.id];
-    return ps !== false && ps !== null;
-  });
-  if (!activeSources.length) activeSources.push(...PAPER_SOURCES); // 源全被禁用时视为全启用（与无 perSource 默认一致）
-  const sourceWeights = activeSources.map((s) => {
-    const w = Number(opts.perSource?.[s.id]?.weight);
-    return Number.isFinite(w) && w > 0 ? w : 1;
-  });
-  const sourcePicks = new Map(activeSources.map((s) => [s.id, []]));
-  const skipQ = new Set(); // 全局去重（跨源）
-  const skipG = new Set(); // 组去重（跨源）
-  const notices = [];
-  // 四路并发：每模块 × 每源独立抽题
-  for (const m of modules) {
-    // 源级配额：按权重精确均摊（largest remainder，总和 = 模块配额）
-    const srcQuotas = allocateQuota(sourceWeights, m.quota);
-    if (m.name === '资料分析') {
-      // 资料分析：整组抽取（标准 5 题一组，容错 3-6）；组数 = ceil(配额/5)，不限源整体抽组
-      //（按源拆分会让小源候选不足而整模块落空），组内题按其所属卷型归属源
-      const G = Math.ceil(m.quota / XINGCE_GROUP_SIZE);
-      const gids = pickGroups(subject, { id: 'any', label: '全部', cond: '1=1' }, difficulty, types, G, skipG, '%资料%', 3, 6);
-      for (const gid of gids) {
-        for (const qid of groupQuestionIds(subject, gid)) {
-          if (skipQ.has(qid)) continue;
-          skipQ.add(qid);
-          const srcId = sourceIdOfCategory(paperCategoryOf(qid));
-          const srcPicks = sourcePicks.get(srcId) ?? sourcePicks.get(activeSources[0].id); // srcId 不在 activeSources 时归入首源（跨源兜底）
-          srcPicks.push({ questionId: qid, groupId: gid, module: m.name, subIdx: 0 });
-        }
-      }
-      continue;
-    }
-    const srcTasks = activeSources.map(async (src, si) => {
-      const srcQuota = srcQuotas[si];
-      if (srcQuota <= 0) return;
-      const picks = [];
-      // 普通模块：子知识点配额分配
-      const subWeights = m.subs.map(([, w]) => w);
-      const subQuota = allocateQuota(subWeights, srcQuota);
-      m.subs.forEach(([subName], si2) => {
-        const q = subQuota[si2];
-        if (q <= 0) return;
-        // 判断推理·逻辑判断（市地一拖五）：配额 ≥5 时含 1 组材料题 + 单题补齐
-        if (m.name === '判断推理' && subName === '逻辑判断' && q >= XINGCE_GROUP_SIZE) {
-          const gids = pickGroups(subject, src, difficulty, types, 1, skipG, '%逻辑%', 4, 6);
-          if (gids.length) {
-            const gid = gids[0];
-            const members = groupQuestionIds(subject, gid);
-            for (const qid of members) {
-              if (!skipQ.has(qid)) { skipQ.add(qid); picks.push({ questionId: qid, groupId: gid, subIdx: si2 }); }
-            }
-            const rest = q - members.length;
-            if (rest > 0) {
-              for (const qid of pickSingle(subject, m.name, subName, src, difficulty, types, rest, weakSet.has(m.name), skipQ)) picks.push({ questionId: qid, groupId: null, subIdx: si2 });
-            }
-            return;
-          }
-        }
-        for (const qid of pickSingle(subject, m.name, subName, src, difficulty, types, q, weakSet.has(m.name), skipQ)) picks.push({ questionId: qid, groupId: null, subIdx: si2 });
-      });
-      if (picks.length) sourcePicks.get(src.id).push(...picks.map((p) => ({ ...p, module: m.name })));
-    });
-    await Promise.all(srcTasks);
-    // 模块级补齐：该模块配额未满（题源不足），跨源补抽单题
-    const have = [...sourcePicks.values()].flat().filter((p) => p.module === m.name).length;
-    if (have < m.quota && m.name !== '资料分析') {
-      const need = m.quota - have;
-      const subWeights = m.subs.map(([, w]) => w);
-      const subQuota = allocateQuota(subWeights, need);
-      m.subs.forEach(([subName], si2) => {
-        if (subQuota[si2] <= 0) return;
-        for (const qid of pickSingle(subject, m.name, subName, { cond: '1=1' }, { min: 1, max: 9 }, types, subQuota[si2], false, skipQ)) {
-          sourcePicks.get(activeSources[0].id).push({ questionId: qid, groupId: null, module: m.name, subIdx: si2, fallback: true });
-        }
-      });
-    }
-  }
-  // 统计与失败源（fallback 补齐题归属首个启用源）
-  const sourceCounts = {};
-  for (const s of activeSources) sourceCounts[s.id] = sourcePicks.get(s.id).length;
-  const failedSources = activeSources.filter((s) => sourceCounts[s.id] === 0).map((s) => s.id);
-  for (const s of activeSources) if (sourceCounts[s.id] === 0) notices.push(`「${s.label}」无可用题目`);
-  // 组卷顺序：官方模块序连排；模块内按子题型（模板 subs 顺序）稳定排序，同题型内随机；逐模块 enrichGroups 保证材料组内相邻
-  const ordered = [];
-  for (const m of modules) {
-    const picks = [...sourcePicks.values()].flat().filter((p) => p.module === m.name);
-    picks.sort((a, b) => (a.subIdx ?? 0) - (b.subIdx ?? 0)); // 稳定排序：同 subIdx 保持抽题随机序
-    const rows = picks.map((p) => ({ questionId: p.questionId, groupId: p.groupId }));
-    const enriched = enrichGroups(rows, subject);
-    for (const q of enriched) q.module = m.name; // 规范模块名（粉笔原始 chapter 名不统一）
-    ordered.push(...enriched);
-  }
-  const enriched = ordered;
-  const total = enriched.length;
-  if (total !== count && Math.abs(total - count) <= 6) trimToCount(enriched, count, sourceCounts); // 资料组超量裁剪，保组完整
-  const total2 = enriched.length;
-  if (Math.abs(total2 - count) > 6) notices.push(`题库资源有限，实际组卷 ${total2} 题（资料分析为整组材料）`);
-  return {
-    ok: true,
-    paperId: `paper_gen_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-    title: `智能组卷 · ${subject} ${total2}题`,
-    subject,
-    total: total2,
-    durationMinutes: Math.max(5, Math.round((total2 * XINGCE_MINUTES) / XINGCE_TOTAL)),
-    difficulty,
-    sourceCounts,
-    failedSources,
-    questions: enriched,
-    notice: notices.length ? notices.join('；') : undefined,
-  };
-}
-
-// ============ 职测组卷引擎（事业编·职测）============
-// 职测考情（2025 版考试大纲，联考 A/B/C 类与山东通用）：90 分钟 / 满分 150（2026 年起改 100）。
-// 模块构成 = 官方通行口径 ∩ 题库实测均值（A/B/C 各 100 题、山东 90 题）；subs 权重 = 官方子模块配额比。
-const ZHI_CE_COMMON_SUBS = {
-  常识判断: [['常识判断', '人文常识', 8], ['常识判断', '科技常识', 4], ['常识判断', '法律常识', 3], ['常识判断', '地理国情', 3], ['常识判断', '经济常识', 2]],
-  言语理解与表达: [['言语理解与表达', '逻辑填空', 8], ['言语理解与表达', '片段阅读', 8], ['言语理解与表达', '语句表达', 4]],
-  判断推理: [['判断推理', '图形推理', 7], ['判断推理', '定义判断', 9], ['判断推理', '类比推理', 9], ['判断推理', '逻辑判断', 10]],
-  资料分析: [['资料分析', '综合', 6], ['资料分析', '增长', 4], ['资料分析', '比重', 2], ['资料分析', '平均数', 2], ['资料分析', '倍数', 1]],
-};
-const ZHI_CE_TEMPLATES = {
-  '联考A类': {
-    total: 100, minutes: 90, score: 150,
-    modules: [
-      { name: '常识判断', count: 20, tint: 'tint-amber', subs: ZHI_CE_COMMON_SUBS.常识判断 },
-      { name: '言语理解与表达', count: 20, tint: 'tint-blue', subs: ZHI_CE_COMMON_SUBS.言语理解与表达 },
-      { name: '数量关系', count: 10, tint: 'tint-orange', subs: [['数量关系', '数学运算', 10]] },
-      { name: '判断推理', count: 35, tint: 'tint-violet', subs: ZHI_CE_COMMON_SUBS.判断推理 },
-      { name: '资料分析', count: 15, tint: 'tint-green', subs: ZHI_CE_COMMON_SUBS.资料分析 },
-    ],
-  },
-  '联考B类': {
-    total: 100, minutes: 90, score: 150,
-    modules: [
-      { name: '常识判断', count: 20, tint: 'tint-amber', subs: ZHI_CE_COMMON_SUBS.常识判断 },
-      { name: '言语理解与表达', count: 25, tint: 'tint-blue', subs: ZHI_CE_COMMON_SUBS.言语理解与表达 },
-      { name: '数量分析', count: 15, tint: 'tint-orange', subs: [['数量关系', '数学运算', 5], ...ZHI_CE_COMMON_SUBS.资料分析] }, // 官方：数学运算 5 + 资料分析 10
-      { name: '判断推理', count: 30, tint: 'tint-violet', subs: ZHI_CE_COMMON_SUBS.判断推理 },
-      { name: '综合分析', count: 10, tint: 'tint-red', subs: [['言语理解与表达', '片段阅读', 10]] }, // 篇章阅读 ≈ 片段阅读
-    ],
-  },
-  '联考C类': {
-    total: 100, minutes: 90, score: 150,
-    modules: [
-      { name: '常识判断', count: 20, tint: 'tint-amber', subs: ZHI_CE_COMMON_SUBS.常识判断 },
-      { name: '言语理解与表达', count: 25, tint: 'tint-blue', subs: ZHI_CE_COMMON_SUBS.言语理解与表达 },
-      { name: '数量分析', count: 10, tint: 'tint-orange', subs: [['数量关系', '数学运算', 5], ['资料分析', '综合', 2], ['资料分析', '增长', 2], ['资料分析', '比重', 1]] }, // 数学运算 5 + 资料分析 5
-      { name: '判断推理', count: 30, tint: 'tint-violet', subs: ZHI_CE_COMMON_SUBS.判断推理 },
-      { name: '综合分析', count: 15, tint: 'tint-red', subs: [['数量关系', '数学运算', 5], ...ZHI_CE_COMMON_SUBS.资料分析] }, // 数学方法/策略制定/实验设计 ≈ 数运+资料
-    ],
-  },
-  '山东': {
-    total: 90, minutes: 90, score: 150,
-    modules: [
-      { name: '常识判断', count: 15, tint: 'tint-amber', subs: [...ZHI_CE_COMMON_SUBS.常识判断.slice(0, 5), ['政治理论', '新思想', 1]] }, // 山东含政治理论（并入常识）
-      { name: '言语理解与表达', count: 20, tint: 'tint-blue', subs: ZHI_CE_COMMON_SUBS.言语理解与表达 },
-      { name: '数量关系', count: 5, tint: 'tint-orange', subs: [['数量关系', '数学运算', 5]] },
-      { name: '判断推理', count: 35, tint: 'tint-violet', subs: ZHI_CE_COMMON_SUBS.判断推理 },
-      { name: '资料分析', count: 15, tint: 'tint-green', subs: ZHI_CE_COMMON_SUBS.资料分析 },
-    ],
-  },
-};
-// 四类卷型源（职测的"四源"= 四类卷，主源为所选类别，题不足时其他类别兜底）
-const ZHI_CE_SOURCES = [
-  { id: 'zcA', label: '联考A类', cond: "p.category = '联考A类'" },
-  { id: 'zcB', label: '联考B类', cond: "p.category = '联考B类'" },
-  { id: 'zcC', label: '联考C类', cond: "p.category = '联考C类'" },
-  { id: 'sd', label: '山东', cond: "p.category = '山东'" },
-];
-
-/** 弱项加权：模块配额 +30%，差额从其余模块按比例扣回（行测/职测共用；保证总和 = total） */
-function applyWeakQuota(modules, weakSet, total) {
-  const boosted = modules.map((m) => (weakSet.has(m.name) ? Math.round(m.quota * 1.3) : m.quota));
-  let sum = boosted.reduce((a, b) => a + b, 0);
-  let guard = 0;
-  while (sum !== total && guard++ < 1000) {
-    if (sum > total) {
-      let best = -1, bestV = 0;
-      boosted.forEach((v, i) => { if (!weakSet.has(modules[i].name) && v > bestV) { bestV = v; best = i; } });
-      if (best < 0) best = boosted.indexOf(Math.max(...boosted));
-      boosted[best] = Math.max(0, boosted[best] - 1);
-      sum -= 1;
-    } else {
-      let best = -1, bestV = 0;
-      boosted.forEach((v, i) => { if (weakSet.has(modules[i].name) && v > bestV) { bestV = v; best = i; } });
-      if (best < 0) best = boosted.indexOf(Math.max(...boosted));
-      boosted[best] += 1;
-      sum += 1;
-    }
-  }
-  return boosted;
-}
-
-/** 生成职测智能组卷：按所选卷型（类别）模板 → 主源抽题 + 其他类别兜底 → 官方模块序连排 */
-async function buildZhiCePaper(opts) {
-  const subject = '事业编·职测';
-  const category = ZHI_CE_TEMPLATES[opts.category] ? opts.category : '联考A类';
-  const template = ZHI_CE_TEMPLATES[category];
-  const difficulty = (typeof opts.difficulty === 'string' && XINGCE_DIFFICULTY[opts.difficulty])
-    ? XINGCE_DIFFICULTY[opts.difficulty]
-    : { min: Number(opts.difficulty?.min) || 3, max: Number(opts.difficulty?.max) || 6 };
-  const types = Array.isArray(opts.types) && opts.types.length ? opts.types.map(Number).filter((t) => t > 0) : [1];
-  const weakSet = new Set(Array.isArray(opts.weak) ? opts.weak : []);
-  // 模块配额 = 官方卷型题量（不缩放）；weak 模块 +30%
-  let modules = template.modules.map((m) => ({ ...m, quota: m.count }));
-  if (weakSet.size) {
-    const boosted = applyWeakQuota(modules, weakSet, template.total);
-    modules = modules.map((m, i) => ({ ...m, quota: boosted[i] })).filter((m) => m.quota > 0);
-  }
-  // 主源（所选类别）+ 兜底源（其他类别，题不足时按序补齐）
-  const mainSrc = ZHI_CE_SOURCES.find((s) => s.cond.includes(`'${category}'`)) || ZHI_CE_SOURCES[0];
-  const fallbackSrcs = ZHI_CE_SOURCES.filter((s) => s.id !== mainSrc.id);
-  const skipQ = new Set();
-  const skipG = new Set();
-  const picks = []; // {questionId, groupId, module, srcId}
-  const notices = [];
-  /** 单题抽：主源优先（weak 时未做优先），不足 → 其他类别兜底 */
-  const pickSubWithFallback = (cat, sub, quota) => {
-    const out = [];
-    const trySrc = (src, q, w) => {
-      for (const qid of pickSingle(subject, cat, sub, src, difficulty, types, q, w, skipQ)) out.push({ questionId: qid, srcId: src.id });
-    };
-    trySrc(mainSrc, quota, weakSet.has(cat));
-    let need = quota - out.length;
-    for (const src of fallbackSrcs) {
-      if (need <= 0) break;
-      trySrc(src, need, false);
-      need = quota - out.length;
-    }
-    return out;
-  };
-  for (const m of modules) {
-    const subWeights = m.subs.map(([, , w]) => w);
-    const subQuota = allocateQuota(subWeights, m.quota);
-    // 资料分析子项合并为整组抽取；其余按知识点单题抽
-    let dataQuota = 0;
-    m.subs.forEach(([cat, sub], si) => {
-      if (cat === '资料分析') dataQuota += subQuota[si];
-      else if (subQuota[si] > 0) {
-        picks.push(...pickSubWithFallback(cat, sub, subQuota[si]).map((p) => ({ ...p, groupId: null, module: m.name, subIdx: si })));
-      }
-    });
-    if (dataQuota > 0) {
-      // 资料组：A 类/山东在"资料分析"章节，B/C 类归入"数量分析"章节 → 多章节匹配
-      const G = Math.max(1, Math.ceil(dataQuota / XINGCE_GROUP_SIZE));
-      const gids = pickGroups(subject, mainSrc, difficulty, types, G, skipG, ['%资料%', '%数量分析%'], 3, 6);
-      if (!gids.length) notices.push(`「资料分析」暂无可用整组材料`);
-      for (const gid of gids) {
-        for (const qid of groupQuestionIds(subject, gid)) {
-          if (!skipQ.has(qid)) {
-            skipQ.add(qid);
-            picks.push({ questionId: qid, groupId: gid, module: m.name, srcId: sourceIdOfCategory(paperCategoryOf(qid)) ?? mainSrc.id, subIdx: 0 });
-          }
-        }
-      }
-    }
-  }
-  // 统计与失败源（职测仅主源为预期来源：只报告主源失败，兜底源 0 题不算失败）
-  const sourceCounts = {};
-  for (const s of ZHI_CE_SOURCES) sourceCounts[s.id] = picks.filter((p) => p.srcId === s.id).length;
-  const failedSources = sourceCounts[mainSrc.id] === 0 ? [mainSrc.id] : [];
-  if (sourceCounts[mainSrc.id] === 0) notices.push(`「${mainSrc.label}」无可用题目`);
-  // 官方模块序连排；模块内按子题型（模板 subs 顺序）稳定排序，同题型内随机；逐模块 enrichGroups 保持材料组相邻
-  const ordered = [];
-  for (const m of modules) {
-    const mPicks = picks.filter((p) => p.module === m.name);
-    mPicks.sort((a, b) => (a.subIdx ?? 0) - (b.subIdx ?? 0));
-    const enriched = enrichGroups(mPicks.map((p) => ({ questionId: p.questionId, groupId: p.groupId })), subject);
-    for (const q of enriched) q.module = m.name;
-    ordered.push(...enriched);
-  }
-  const total = ordered.length;
-  if (total !== template.total && Math.abs(total - template.total) <= 6) trimToCount(ordered, template.total, sourceCounts); // 资料组超量裁剪，保组完整
-  const total2 = ordered.length;
-  if (Math.abs(total2 - template.total) > 6) notices.push(`题库资源有限，实际组卷 ${total2} 题（资料分析为整组材料）`);
-  return {
-    ok: true,
-    paperId: `paper_gen_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-    title: `智能组卷 · ${subject}·${category} ${total2}题`,
-    subject,
-    category,
-    total: total2,
-    durationMinutes: template.minutes,
-    difficulty,
-    sourceCounts,
-    failedSources,
-    questions: ordered,
-    notice: notices.length ? notices.join('；') : undefined,
-  };
-}
-
-// 只读题库的静态统计缓存（题库运行时不变；仅缓存 totals/idxMap 等不含做题统计的数据）
-const chapterCache = new Map();
 
 /**
  * 自定义题材料分组组装（Web/App 双端同构）：
@@ -1364,102 +445,63 @@ function groupCustomPracticeRows(rows, mapper) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const pathname = decodeURIComponent(url.pathname);
+  res.setHeader('Cache-Control','no-store');
+  res.setHeader('X-Content-Type-Options','nosniff');
+  res.setHeader('Referrer-Policy','same-origin');
+  res.setHeader('Cross-Origin-Resource-Policy','same-origin');
+  res.setHeader('Content-Security-Policy',"frame-ancestors 'none'; object-src 'none'; base-uri 'self'");
+  const access=checkAccess(req);
+  if(access!==200) {
+    if(access===401)res.setHeader('WWW-Authenticate','Basic realm="Shangan local"');
+    return err(res,access,access===401?'请先登录本机调试服务':'仅允许本机同源访问');
+  }
+  let url,pathname;
+  try { ({url,pathname}=localPath(req.url)); } catch { return err(res,400,'请求地址无效'); }
+
+  if(pathname.startsWith('/formula/') && req.method==='GET'){
+    const key=pathname.slice('/formula/'.length);
+    if (!/^[a-zA-Z0-9_-]{1,1024}$/.test(key)||!fs.existsSync(imageFile))return err(res,404,'缺少图片');
+    try {
+      if(!formulaReader){
+        const images=new DatabaseSync(imageFile,{readOnly:true});
+        formulaReader=images.prepare('SELECT mime,blob FROM images WHERE key=?');
+      }
+      const rec=formulaReader.get(key);
+      if(!rec?.blob?.length || !/^image\/(png|gif|jpeg|webp)$/.test(rec.mime))return err(res,404,'缺少图片');
+      res.writeHead(200,{'Content-Type':rec.mime,'Content-Length':rec.blob.length,'Cache-Control':'private,max-age=86400','X-Content-Type-Options':'nosniff'});
+      return res.end(rec.blob);
+    } catch {return err(res,503,'离线图片暂不可用');}
+  }
 
   // ---- API ----
   if (pathname.startsWith('/api/')) {
     try {
-      // 科目列表（questions = 唯一题目数，跨卷重复题去重；done = 该科目答对且去重的已做题目数）
       if (pathname === '/api/subjects' && req.method === 'GET') {
-        if (!chapterCache.has('subjects|static')) {
-          chapterCache.set('subjects|static', pdb.prepare(`
-            SELECT tp.subjectName,
-                   COUNT(DISTINCT tp.id) AS papers,
-                   COUNT(DISTINCT tq.questionId) AS questions
-            FROM tiku.papers tp
-            LEFT JOIN tiku.questions tq ON tq.paperId = tp.id
-            WHERE (tp.subjectName = '事业编·公基'
-           OR CAST(substr(tp.name, MAX(1, instr(tp.name, '20')), 4) AS INTEGER) BETWEEN ${YEAR_FROM} AND ${YEAR_TO})
-            GROUP BY tp.subjectName
-          `).all());
-        }
-        const staticRows = chapterCache.get('subjects|static');
-        // 综应只保留 A 类：主界面题目数按分类树口径（question_categories），与专项练习一致
-        const zongyingN = pdb.prepare(`SELECT COUNT(DISTINCT qc.question_id) AS n FROM question_categories qc
-          JOIN tiku.questions q ON q.questionId = qc.question_id
-          JOIN tiku.papers p ON p.id = q.paperId AND ${YEAR_OF} BETWEEN ${YEAR_FROM} AND ${YEAR_TO}
-          WHERE qc.subject = '事业编·综应'`).get().n;
-        // 动态部分：已做对的去重题数（随做题记录变化，不缓存；subject 以题库为准）
-        const doneRows = pdb.prepare(`
-          SELECT tp.subjectName, COUNT(DISTINCT r.question_id) AS done
-          FROM tiku.papers tp
-          JOIN tiku.questions tq ON tq.paperId = tp.id
-          JOIN practice_records r ON r.question_id = tq.questionId AND r.is_correct = 1
-          WHERE (tp.subjectName = '事业编·公基'
-           OR CAST(substr(tp.name, MAX(1, instr(tp.name, '20')), 4) AS INTEGER) BETWEEN ${YEAR_FROM} AND ${YEAR_TO})
-          GROUP BY tp.subjectName
-        `).all();
-        const doneMap = new Map(doneRows.map((r) => [r.subjectName, Number(r.done || 0)]));
-        return json(res, 200, staticRows.map((r) => {
-          const questions = r.subjectName === '事业编·综应' ? Number(zongyingN) : Number(r.questions);
-          return { ...r, papers: Number(r.papers), questions, done: doneMap.get(r.subjectName) || 0 };
-        }));
+        return json(res,200,sharedQuestions.subjects(completedIds()));
       }
-      // 科目下分类（questions = 唯一题目数，跨卷重复题去重）
       if (pathname === '/api/categories' && req.method === 'GET') {
-        const subject = url.searchParams.get('subject');
-        if (!subject) return err(res, 400, '缺少 subject');
-        const catKey = `categories|${subject}`;
-        if (!chapterCache.has(catKey)) {
-          // 综应只保留 A 类（用户要求）：过滤联考B/C/D类试卷分类
-          const rows = db.prepare(
-            `SELECT p.category, COUNT(DISTINCT p.id) AS papers, COUNT(DISTINCT q.questionId) AS questions FROM papers p LEFT JOIN questions q ON q.paperId = p.id WHERE p.subjectName = ? AND ${YEAR_OF} BETWEEN ${YEAR_FROM} AND ${YEAR_TO} GROUP BY p.category ORDER BY papers DESC, category`
-          ).all(subject);
-          const filtered = subject === '事业编·综应' ? rows.filter((r) => !['联考B类', '联考C类', '联考D类'].includes(r.category)) : rows;
-          chapterCache.set(catKey, filtered);
-        }
-        return json(res, 200, chapterCache.get(catKey));
+        const subject=url.searchParams.get('subject');
+        if (!subject) return err(res,400,'缺少 subject');
+        return json(res,200,sharedQuestions.categories(subject));
       }
-      // 考点列表（来自粉笔 keypoints，供「按考点练」筛选）
-      if (pathname === '/api/keypoints' && req.method === 'GET') {
-        const subject = url.searchParams.get('subject');
-        if (!subject) return err(res, 400, '缺少 subject');
-        const kpKey = `keypoints|${subject}`;
-        if (!chapterCache.has(kpKey)) {
-          const rows = db.prepare(
-            `SELECT kp.kpName AS name, COUNT(DISTINCT kp.questionId) AS questions
-             FROM question_keypoints kp
-             JOIN questions q ON q.questionId = kp.questionId
-             JOIN papers p ON p.id = q.paperId
-             WHERE p.subjectName = ?
-             GROUP BY kp.kpName
-             HAVING questions >= 8
-             ORDER BY questions DESC`
-          ).all(subject);
-          chapterCache.set(kpKey, rows);
-        }
-        return json(res, 200, chapterCache.get(kpKey));
+      if (req.method==='GET' && ['/api/chapters','/api/keypoints'].includes(pathname)) {
+        const subject=url.searchParams.get('subject');
+        if(!subject) return err(res,400,'缺少 subject');
+        const query=pathname==='/api/chapters' ? sharedQuestions.chapters : sharedQuestions.keypoints;
+        return json(res,200,query(subject,url.searchParams.get('mock')||'',url.searchParams.get('year')||'all',completedIds(subject)));
       }
       // 试卷列表
-      if (pathname === '/api/papers' && req.method === 'GET') {
-        const subject = url.searchParams.get('subject');
-        const category = url.searchParams.get('category');
-        const limit = Math.min(Number(url.searchParams.get('limit') || 50), 2000);
-        if (!subject) return err(res, 400, '缺少 subject');
-        const rows = category
-          ? qPapersByCategory.all(subject, category).slice(0, limit)
-          : qPapersBySubject.all(subject).slice(0, limit);
-        return json(res, 200, rows);
+      if (['/api/collections','/api/papers'].includes(pathname) && req.method === 'GET') {
+        const s=url.searchParams.get('subject');
+        if (!s) return err(res,400,'缺少 subject');
+        const list=pathname==='/api/collections' ? sharedQuestions.collections : sharedQuestions.papers;
+        return json(res,200,list(s,url.searchParams.get('category'),Number(url.searchParams.get('limit') || 50)));
       }
-      // 试卷详情（含题目）
-      if (pathname.match(/^\/api\/papers\/\d+$/) && req.method === 'GET') {
-        const id = Number(pathname.split('/')[3]);
-        const paper = qPaperById.get(id);
-        if (!paper) return err(res, 404, '试卷不存在');
-        paper.chapters = JSON.parse(paper.chapters || '[]');
-        paper.questions = qQuestionsByPaper.all(id).map(toQuestion);
-        return json(res, 200, paper);
+      if (/^\/api\/papers\/\d+$/.test(pathname) && req.method==='GET') {
+        const id=Number(pathname.split('/')[3]);
+        try {
+          return json(res,200,sharedQuestions.paperById(id,{limit:url.searchParams.get('limit'),offset:url.searchParams.get('offset')}));
+        } catch (error) {return err(res,error.status||409,error.message);}
       }
       // 试卷材料（materials.db 分块：材料1..N）
       if (pathname.match(/^\/api\/papers\/\d+\/materials$/) && req.method === 'GET') {
@@ -1477,89 +519,14 @@ const server = http.createServer(async (req, res) => {
       }
       // 按章节随机出题（刷题；mock=0 真题 / mock=1 模拟题 / 缺省不限；chapters 逗号分隔多章节；group+sub 按树节点）
       if (pathname === '/api/practice' && req.method === 'GET') {
-        const subject = url.searchParams.get('subject');
-        const chapter = url.searchParams.get('chapter');
-        const chapters = url.searchParams.get('chapters');
-        const group = url.searchParams.get('group');
-        const sub = url.searchParams.get('sub');
-        const mock = url.searchParams.get('mock');
-        const year = url.searchParams.get('year') || undefined; // 自定义刷题：'all'|'3'|'5'|'10'；缺省近十年
-        const difficulty = url.searchParams.get('difficulty') || undefined; // 自定义刷题：'easy'|'balanced'|'hard'|'random'
-        const n = Math.min(Number(url.searchParams.get('n') || 10), 50);
-        // 自定义刷题（custom=1）：题量由面板控制，不走随机练习的 15 题/申论 2 题规则
-        const custom = url.searchParams.get('custom') === '1';
-        // 自定义刷题：多抽 3 倍候选（材料组整组剔除后仍能凑满），再按面板题量裁剪
-        const fetchN = custom ? Math.min(n * 3, 150) : n;
-        if (!subject) return err(res, 400, '缺少 subject');
-        const chList = chapters ? chapters.split(',').map((s) => s.trim()).filter(Boolean) : (chapter ? [chapter] : null);
-        const max = custom ? n : practiceMax(subject, group, chList);
-        // 材料组整组难度检查（自定义刷题难度过滤时）：组内任一题不满足 → 整组剔除；random/缺省不检查
-        const diffFilter = (difficulty && difficulty !== 'random' && XINGCE_DIFFICULTY[difficulty]) || null;
-        // 按树节点出题（ESSAY_TREE：综应/申论查分类索引，事业编查章节映射）
-        if (group) {
-          if (subject === '公务员·申论' || subject === '事业编·综应' || subject === '公务员·行测' || subject === '事业编·职测') {
-            // sub='全部' → 该大模块全部题（不限子模块）；只取库中真实存在的题（且属近十年，year 参数控制）
-            const yc = yearCond(year === undefined ? '10' : year);
-            const dc = diffCond(difficulty);
-            const ids = (sub === '全部'
-              ? pdb.prepare(`SELECT qc.question_id FROM question_categories qc
-                  JOIN tiku.questions q ON q.questionId = qc.question_id
-                  JOIN tiku.papers p ON p.id = q.paperId
-                  WHERE qc.category = ? AND qc.subject = ? ${yc}${dc} GROUP BY qc.question_id ORDER BY RANDOM() LIMIT ?`)
-              : pdb.prepare(`SELECT qc.question_id FROM question_categories qc
-                  JOIN tiku.questions q ON q.questionId = qc.question_id
-                  JOIN tiku.papers p ON p.id = q.paperId
-                  WHERE qc.category = ? AND qc.sub = ? AND qc.subject = ? ${yc}${dc} GROUP BY qc.question_id ORDER BY RANDOM() LIMIT ?`)
-            ).all(...(sub === '全部' ? [group, subject, fetchN] : [group, sub, subject, fetchN])).map((r) => r.question_id);
-            if (!ids.length) return json(res, 200, []);
-            const qs = db.prepare(
-              `SELECT q.questionId, q.paperId, q.chapter, q.type, q.content, q.contentHtml, q.options, q.answer, q.answerIndex, q.difficulty, q.analysis, q.analysisHtml
-               FROM questions q WHERE q.questionId IN (${ids.map(() => '?').join(',')}) GROUP BY q.questionId`
-            ).all(...ids);
-            return json(res, 200, trimToMax(enrichGroups(qs, subject, diffFilter), max));
-          }
-          // 事业编：查 ESSAY_TREE 节点对应章节
-          const chs = db.prepare(`
-            SELECT DISTINCT q.chapter FROM questions q JOIN papers p ON p.id = q.paperId
-            WHERE p.subjectName = ? AND q.chapter != '' ${yearCond('10')}
-          `).all(subject).map((r) => r.chapter).filter((ch) => {
-            const node = mapEssayChapterToNode(ch);
-            return node && node.group === group && (sub === '全部' || node.sub === sub);
-          });
-          const rows = randomQuestions(subject, chs.length ? chs : null, fetchN, mock, year, difficulty);
-          return json(res, 200, trimToMax(enrichGroups(rows, subject, diffFilter), max));
-        }
-        // 按考点出题（粉笔 keypoints）
-        const keypoint = url.searchParams.get('keypoint');
-        if (keypoint) {
-          const ids = db.prepare(
-            `SELECT kp.questionId FROM question_keypoints kp
-             JOIN questions q ON q.questionId = kp.questionId
-             JOIN papers p ON p.id = q.paperId
-             WHERE kp.kpName = ? AND p.subjectName = ?
-             GROUP BY kp.questionId ORDER BY RANDOM() LIMIT ?`
-          ).all(keypoint, subject, fetchN).map((r) => r.questionId);
-          if (!ids.length) return json(res, 200, []);
-          const qs = db.prepare(
-            `SELECT q.questionId, q.paperId, q.chapter, q.type, q.content, q.contentHtml, q.options, q.answer, q.answerIndex, q.difficulty, q.analysis, q.analysisHtml
-             FROM questions q WHERE q.questionId IN (${ids.map(() => '?').join(',')}) GROUP BY q.questionId`
-          ).all(...ids);
-          return json(res, 200, trimToMax(enrichGroups(qs, subject, null), max));
-        }
-        const rows = randomQuestions(subject, chList, fetchN, mock, year, difficulty);
-        return json(res, 200, trimToMax(enrichGroups(rows, subject, diffFilter), max));
+        const opts = Object.fromEntries(url.searchParams);
+        if (!opts.subject) return err(res,400,'缺少 subject');
+        return json(res,200,sharedQuestions.practice(opts.subject,opts));
       }
-      // 题目搜索（题干关键词；跨科目，按 questionId 去重）
+
       if (pathname === '/api/search' && req.method === 'GET') {
-        const text = (url.searchParams.get('q') || '').trim();
-        if (!text) return json(res, 200, { list: [] });
-        const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 30), 1), 50);
-        const rows = db.prepare(`SELECT q.questionId id, MIN(q.content) content, MIN(q.chapter) chapter,
-            MIN(p.subjectName) subject, MIN(p.name) paper,
-            MAX(CASE WHEN TRIM(COALESCE(q.analysis, '')) <> '' THEN 1 ELSE 0 END) hasAnalysis
-          FROM questions q JOIN papers p ON p.id = q.paperId
-          WHERE q.content LIKE ? GROUP BY q.questionId ORDER BY id DESC LIMIT ?`).all(`%${text}%`, limit);
-        return json(res, 200, { list: rows });
+        const { q,limit,subject,year } = Object.fromEntries(url.searchParams);
+        return json(res, 200, {list:sharedQuestions.search(q,limit || 30,{subject,year})});
       }
       // 单题详情（错题本/收藏夹点进重练用；与 /api/practice 同一输出结构）
       if (pathname === '/api/question' && req.method === 'GET') {
@@ -1581,214 +548,20 @@ const server = http.createServer(async (req, res) => {
         }
         const id = Number(raw);
         if (!id) return err(res, 400, '缺少 id');
-        const q = qQuestionById.get(id);
-        if (!q) return err(res, 404, '题目不存在');
-        const subject = pdb.prepare('SELECT subjectName FROM tiku.papers WHERE id = ?').get(q.paperId)?.subjectName ?? '';
-        // 材料组信息（与 /api/practice 同构）：错题本/收藏夹单题重练也要显示给定材料
-        const [enriched] = enrichGroups([q], subject, null);
-        return json(res, 200, { ...(enriched || toQuestion(q)), subject, deep: deepOf(q) });
-      }
-      // 章节列表（含题量 + 用户做题统计，支持 mock 过滤）
-      if (pathname === '/api/chapters' && req.method === 'GET') {
-        const subject = url.searchParams.get('subject');
-        const mock = url.searchParams.get('mock');
-        if (!subject) return err(res, 400, '缺少 subject');
-        const cond = mockCond(mock);
-        // 题库只读：章节题量统计缓存（key=subject|mock；做题记录变化只影响下方 done，不缓存）
-        const totalsKey = `totals|${subject}|${mock ?? ''}`;
-        if (!chapterCache.has(totalsKey)) {
-          chapterCache.set(totalsKey, db.prepare(`
-            SELECT q.chapter, COUNT(*) c FROM questions q JOIN papers p ON p.id = q.paperId
-            WHERE p.subjectName = ? ${cond}${yearCond('10')} GROUP BY q.chapter ORDER BY c DESC
-          `).all(subject));
+        try {
+          return json(res, 200, sharedQuestions.questionById(id, url.searchParams.get('paperId')));
+        } catch (error) {
+          if (error.status === 404) return err(res, 404, error.message);
+          throw error;
         }
-        const totals = chapterCache.get(totalsKey);
-        const done = pdb.prepare(`
-          SELECT chapter, COUNT(*) c, SUM(is_correct) ok FROM practice_records
-          WHERE subject = ? AND is_correct IS NOT NULL GROUP BY chapter
-        `).all(subject);
-        const doneMap = new Map(done.map((d) => [d.chapter, d]));
-        const list = totals.map((t) => {
-          const d = doneMap.get(t.chapter);
-          return {
-            name: t.chapter,
-            total: t.c,
-            done: d?.c || 0,
-            correct: d?.ok || 0,
-            rate: d?.c ? Math.round((d.ok / d.c) * 100) : null,
-          };
-        });
-        // ===== 粉笔树 1:1 复刻：把章节挂载到粉笔知识点树节点 =====
-        // 行测/职测 用 FENBI_TREE；主观题题库（申论/综应/事业编公基）用 ESSAY_TREE
-        const isXingce = subject === '公务员·行测' || subject === '事业编·职测';
-        const isGongji = subject === '事业编·公基';
-        const essaySubjects = ['公务员·申论', '事业编·综应'];
-        const nodeChapters = new Map(); // key = group|sub|leaf
-        const otherChapters = []; // 无法匹配的章节（其他大模块）
-        const objectiveChapters = []; // 事业编客观题章节（归"客观题"组）
-        const objByType = new Map(); // 客观题题型 → 章节对象列表
-        for (const c of list) {
-          if (isXingce) {
-            const node = mapChapterToNode(c.name);
-            if (!node) { otherChapters.push(c); continue; }
-            const key = node.leaf ? `${node.group}|${node.sub}|${node.leaf}` : `${node.group}|${node.sub}`;
-            if (!nodeChapters.has(key)) nodeChapters.set(key, []);
-            nodeChapters.get(key).push(c);
-          } else if (isGongji || essaySubjects.includes(subject)) {
-            // 公基：题量来自分类索引（question_categories）；申论/综应同样走索引
-            otherChapters.push(c);
-          } else {
-            // 事业编：章节映射到 ESSAY_TREE 或客观题组
-            const node = mapEssayChapterToNode(c.name);
-            if (node) {
-              const key = `${node.group}|${node.sub}`;
-              if (!nodeChapters.has(key)) nodeChapters.set(key, []);
-              nodeChapters.get(key).push(c);
-            } else {
-              objectiveChapters.push(c);
-              const t = essayObjectiveGroup(c.name);
-              if (!objByType.has(t)) objByType.set(t, []);
-              objByType.get(t).push(c);
-            }
-          }
-        }
-        const sum = (arr) => ({
-          total: arr.reduce((s, c) => s + c.total, 0),
-          done: arr.reduce((s, c) => s + c.done, 0),
-          rate: (() => { const w = arr.filter((c) => c.rate != null); return w.length ? Math.round(w.reduce((s, c) => s + c.rate, 0) / w.length) : null; })(),
-        });
-        // 组装树：行测用 FENBI_TREE；主观题题库用 ESSAY_TREE + 分类索引/客观题组
-        let groups;
-        if (isXingce || isGongji) {
-          // 行测：子模块题量 = 章节映射题（nodeChapters）+ 内容分类索引题（question_categories）
-          // 只数库中真实存在的题（排除已删占位题的索引残留）
-          const idxMap = new Map(); // `${category}|${sub}` -> 题数
-          const idxKey = `idxmap|${subject}`;
-          if (!chapterCache.has(idxKey)) {
-            chapterCache.set(idxKey, pdb.prepare(`
-              SELECT qc.category, qc.sub, COUNT(DISTINCT qc.question_id) c FROM question_categories qc
-              JOIN tiku.questions q ON q.questionId = qc.question_id
-              JOIN tiku.papers p ON p.id = q.paperId AND ${YEAR_OF} BETWEEN ${YEAR_FROM} AND ${YEAR_TO}
-              WHERE qc.subject = ?
-              GROUP BY qc.category, qc.sub
-            `).all(subject));
-          }
-          for (const r of chapterCache.get(idxKey)) {
-            idxMap.set(`${r.category}|${r.sub}`, r.c);
-          }
-          // 已做 = 该分类索引下的做题记录数（与总题量同源：question_categories；动态数据，不缓存）
-          const doneMap = new Map(); // `${category}|${sub}` -> {c, ok}
-          for (const r of pdb.prepare(`
-            SELECT qc.category, qc.sub, COUNT(*) c, COALESCE(SUM(r.is_correct), 0) ok
-            FROM practice_records r JOIN question_categories qc ON qc.question_id = r.question_id AND qc.subject = ?
-            GROUP BY qc.category, qc.sub
-          `).all(subject)) {
-            doneMap.set(`${r.category}|${r.sub}`, { c: r.c, ok: r.ok });
-          }
-          if (isGongji) {
-            // 公基：题量按「组」聚合（question_categories.sub 为空串，不打散到子模块）
-            // 不套年份过滤 —— 公基卷跨 2015-2024，收紧年份会把大半题目挡掉
-            const gt = new Map();
-            const gd = new Map();
-            for (const r of pdb.prepare(`
-              SELECT qc.category, COUNT(DISTINCT qc.question_id) c
-              FROM question_categories qc
-              JOIN tiku.questions q ON q.questionId = qc.question_id
-              WHERE qc.subject = ?
-              GROUP BY qc.category
-            `).all(subject)) {
-              gt.set(r.category, Number(r.c) || 0);
-            }
-            for (const r of pdb.prepare(`
-              SELECT qc.category, COUNT(*) c
-              FROM practice_records r JOIN question_categories qc ON qc.question_id = r.question_id AND qc.subject = ?
-              GROUP BY qc.category
-            `).all(subject)) {
-              gd.set(r.category, Number(r.c) || 0);
-            }
-            groups = GONGJI_TREE.map((g) => {
-              const total = gt.get(g.group) || 0;
-              const done = gd.get(g.group) || 0;
-              return {
-                group: g.group, total, done, rate: null, chapters: [],
-                subs: [{ name: '全部', total, done, rate: null, chapters: [], leaves: [] }],
-              };
-            });
-          } else {
-          groups = FENBI_TREE.map((g) => {
-            // 统一口径：唯一题数（跨卷重复题去重），纯索引
-            const subs = g.subs.map((sub) => {
-              const idxTotal = idxMap.get(`${g.group}|${sub.name}`) || 0;
-              const d = doneMap.get(`${g.group}|${sub.name}`);
-              return { name: sub.name, total: idxTotal, done: d?.c || 0, rate: null, chapters: [], leaves: [] };
-            });
-            const total = subs.reduce((s, x) => s + x.total, 0);
-            return { group: g.group, total, done: subs.reduce((s, x) => s + x.done, 0), rate: null, chapters: [], subs };
-          });
-          }
-        } else {
-          // ESSAY_TREE 题库：节点数据来自分类索引（综应/申论）或章节映射（事业编）
-          const essayFromIndex = essaySubjects.includes(subject);
-          // 一次批量统计所有分类节点（避免对 ESSAY_TREE 每节点逐条执行 EXISTS 全表扫描）
-          // 注意：含做题统计(done)属动态数据，不缓存
-          const nodeStatsMap = new Map();
-          if (essayFromIndex) {
-            for (const r of pdb.prepare(`
-              SELECT qc.category, qc.sub, COUNT(DISTINCT qc.question_id) c,
-                     COUNT(DISTINCT CASE WHEN r.is_correct = 1 THEN qc.question_id END) ok
-              FROM question_categories qc
-              JOIN tiku.questions q ON q.questionId = qc.question_id
-              JOIN tiku.papers p ON p.id = q.paperId AND ${YEAR_OF} BETWEEN ${YEAR_FROM} AND ${YEAR_TO}
-              LEFT JOIN practice_records r ON r.question_id = qc.question_id
-              WHERE qc.subject = ?
-              GROUP BY qc.category, qc.sub
-            `).all(subject)) {
-              nodeStatsMap.set(`${r.category}|${r.sub}`, { total: Number(r.c) || 0, done: r.ok ?? null, rate: null });
-            }
-          }
-          const nodeStats = (group, sub) => {
-            if (essayFromIndex) {
-              return nodeStatsMap.get(`${group}|${sub}`) || { total: 0, done: null, rate: null };
-            }
-            const cs = nodeChapters.get(`${group}|${sub}`) || [];
-            return { ...sum(cs), chapters: cs.map((c) => c.name) };
-          };
-          // 主观题题库：申论用 SHENLUN_TREE（标准五题型），综应用 ZONGYING_TREE（A/B/C/D 类），事业编公基等其他用 ESSAY_TREE
-          const tree = subject === '公务员·申论' ? SHENLUN_TREE : subject === '事业编·综应' ? ZONGYING_TREE : ESSAY_TREE;
-          groups = tree.map((g) => {
-            const subs = g.subs.map((sub) => {
-              const st = nodeStats(g.group, sub.name);
-              return { name: sub.name, ...st, chapters: st.chapters || [], leaves: [] };
-            });
-            // 大模块 total = 子模块之和
-            const total = subs.reduce((s, x) => s + x.total, 0);
-            return { group: g.group, total, done: subs.reduce((s, x) => s + (x.done || 0), 0), rate: null, chapters: [], subs };
-          });
-          // 事业编客观题组
-          if (objectiveChapters.length) {
-            const typeSubs = [...objByType.entries()].map(([t, cs]) => ({
-              name: t === '其他' ? '其他题型' : `${t}选择题`,
-              ...sum(cs),
-              chapters: cs.map((c) => c.name),
-              leaves: [],
-            }));
-            groups.push({ group: '客观题', ...sum(objectiveChapters), chapters: objectiveChapters.map((c) => c.name), subs: typeSubs });
-          }
-        }
-        return json(res, 200, groups);
       }
       // 智能组卷：POST /api/paper/generate —— 契约 intelligent-paper-contract.md §4.1（行测 + 职测）
       if (pathname === '/api/paper/generate' && req.method === 'POST') {
-        let raw = '';
-        for await (const chunk of req) raw += chunk;
+        const raw = await readText(req);
         let body = {};
         try { body = JSON.parse(raw || '{}'); } catch { /* 保持 {} */ }
         try {
-          let paper;
-          if (body.subject === '公务员·行测') paper = await buildXingcePaper(body);
-          else if (body.subject === '事业编·职测') paper = await buildZhiCePaper(body);
-          else return json(res, 200, { ok: false, error: `「${body.subject || '未知科目'}」智能组卷暂未开放，当前支持：公务员·行测、事业编·职测` });
-          return json(res, 200, paper);
+          return json(res, 200, sharedQuestions.generatePaper(body));
         } catch (e) {
           return json(res, 200, { ok: false, error: `组卷失败：${e.message}` });
         }
@@ -1840,8 +613,7 @@ const server = http.createServer(async (req, res) => {
       }
       // 收藏：添加/取消
       if (pathname === '/api/favorites' && (req.method === 'POST' || req.method === 'DELETE')) {
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const { questionId, subject, chapter } = JSON.parse(body || '{}');
         if (questionId == null) return err(res, 400, '缺少 questionId');
         if (req.method === 'POST') {
@@ -1907,8 +679,7 @@ const server = http.createServer(async (req, res) => {
       }
       // 笔记：添加/修改（一题一笔记，已存在则更新 note 与 updated_at）/ 删除
       if (pathname === '/api/notes' && (req.method === 'POST' || req.method === 'DELETE')) {
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const { questionId, subject, chapter, note } = JSON.parse(body || '{}');
         if (questionId == null) return err(res, 400, '缺少 questionId');
         if (req.method === 'POST') {
@@ -1927,9 +698,8 @@ const server = http.createServer(async (req, res) => {
       }
       // 判分（粉笔题 + 自定义题 custom- 前缀均支持）
       if (pathname === '/api/check' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
-        const { questionId, selected } = JSON.parse(body || '{}');
+        const body = await readText(req);
+        const { questionId, selected, paperId } = JSON.parse(body || '{}');
         if (questionId == null) return err(res, 400, '缺少 questionId');
         let q = null;
         if (String(questionId).startsWith('custom-')) {
@@ -1937,7 +707,7 @@ const server = http.createServer(async (req, res) => {
           const r = pdb.prepare('SELECT * FROM custom_questions WHERE id = ?').get(cid);
           if (r) q = { content: r.prompt, material: r.material || '', options: r.options, answer: r.answer || '', answerIndex: r.answer_index == null ? -1 : Number(r.answer_index), analysis: r.analysis || '', type: 'custom' };
         } else {
-          q = qQuestionById.get(questionId);
+          q = readQuestionRow(tikuReader, questionId, paperId);
         }
         if (!q) return err(res, 404, '题目不存在');
         return json(res, 200, checkAnswer(q, selected));
@@ -1945,8 +715,7 @@ const server = http.createServer(async (req, res) => {
       // ---- 自定义题库（2026-08-15）：批次=一次导入的文件；题目字段与粉笔 questions 同构 ----
       // 导入：建批次 + 批量插题（前端已解析成结构化字段）
       if (pathname === '/api/custom/import' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const { name, questions, subject } = JSON.parse(body || '{}');
         if (!name || !Array.isArray(questions) || questions.length === 0) return err(res, 400, '缺少批次名或题目');
         const subj = String(subject || '').trim() || '自定义';
@@ -1989,8 +758,7 @@ const server = http.createServer(async (req, res) => {
       }
       // 批改名（可同时改科目）
       if (pathname === '/api/custom/batch' && req.method === 'PUT') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const { id, name, subject } = JSON.parse(body || '{}');
         const nid = Number(id);
         if (!nid || !String(name || '').trim()) return err(res, 400, '缺少 id 或批次名');
@@ -2004,8 +772,7 @@ const server = http.createServer(async (req, res) => {
       }
       // 合并批次：把选中的批次题目并入第一个（id 最小）批次，删其余批次
       if (pathname === '/api/custom/batch/merge' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const { ids, name } = JSON.parse(body || '{}');
         const idList = (Array.isArray(ids) ? ids : []).map(Number).filter(Boolean);
         if (idList.length < 2) return err(res, 400, '至少选择两个批次');
@@ -2027,8 +794,7 @@ const server = http.createServer(async (req, res) => {
       }
       // 拆分批次：勾选题目移入新批次
       if (pathname === '/api/custom/batch/split' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const { batch_id, question_ids, name } = JSON.parse(body || '{}');
         const bid = Number(batch_id);
         const qids = (Array.isArray(question_ids) ? question_ids : []).map(Number).filter(Boolean);
@@ -2059,8 +825,7 @@ const server = http.createServer(async (req, res) => {
       }
       // 改单题
       if (pathname === '/api/custom/question' && req.method === 'PUT') {
-        let raw = '';
-        for await (const chunk of req) raw += chunk;
+        const raw = await readText(req);
         const parsed = JSON.parse(raw || '{}');
         const { id, prompt, material, options, answer, answer_index, analysis, images } = parsed;
         const qid = Number(id);
@@ -2108,8 +873,7 @@ const server = http.createServer(async (req, res) => {
       }
       // 材料分组/取消分组：同一 material_id 的题刷题时共用一份材料（显示 第 n/m 小问）
       if (pathname === '/api/custom/questions/group' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const { ids, action, groupId } = JSON.parse(body || '{}');
         const idList = (Array.isArray(ids) ? ids : []).map(Number).filter(Boolean);
         if (!idList.length) return err(res, 400, '请先勾选题目');
@@ -2169,8 +933,7 @@ const server = http.createServer(async (req, res) => {
       }
       // 按材料内容自动分组：相同材料文本归为一组（≥2 题才分组；空材料不参与）
       if (pathname === '/api/custom/questions/auto-group' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const { batch_id } = JSON.parse(body || '{}');
         const bid = Number(batch_id);
         if (!bid) return err(res, 400, '缺少 batch_id');
@@ -2203,8 +966,7 @@ const server = http.createServer(async (req, res) => {
       }
       // 判分：复用 checkAnswer，写 practice_records（subject='自定义'，chapter=批次名）
       if (pathname === '/api/custom/check' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const { questionId, selected, batchId, chapter } = JSON.parse(body || '{}');
         const cid = Number(String(questionId || '').replace(/^custom-/, ''));
         if (!cid) return err(res, 400, '缺少 questionId');
@@ -2232,159 +994,23 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, result);
       }
       // ---- 做题记录（practice.db，服务端跨设备同步） ----
-      // 提交一条做题记录（前端判分后自动上报）
-      if (pathname === '/api/records' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
-        const { questionId, subject, chapter, type, selected, correct, costMs, paperId } = JSON.parse(body || '{}');
-        if (questionId == null) return err(res, 400, '缺少 questionId');
-        // 来源归档：按题目真实来源算大模块/子模块（与错题本/收藏/笔记分组同口径），旧记录靠一键整理回填
-        const cls = classifySource(questionId);
-        const r = pdb.prepare(`
-          INSERT INTO practice_records (question_id, paper_id, subject, chapter, question_type, selected, is_correct, cost_ms, group_key, sub_key)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          questionId,
-          paperId ?? cls.paperId ?? null,
-          subject || '',
-          chapter || '',
-          type ?? 0,
-          JSON.stringify(selected ?? null),
-          correct == null ? null : (correct ? 1 : 0),
-          costMs ?? 0,
-          cls.groupKey,
-          cls.subKey,
-        );
-        // 错题自动移除：客观题累计做对 3 次（按不同日期计，避免同日多次去重口径不一致）→ 错题记录软删除（archived=1，统计历史保留）
-        // 只针对行测/职测客观题（错题本收录范围），主观题（correct=null）不参与
-        if (correct === true) {
-          const okDays = pdb.prepare('SELECT COUNT(DISTINCT date(created_at)) n FROM practice_records WHERE question_id = ? AND is_correct = 1').get(questionId).n;
-          if (okDays >= 3) {
-            pdb.prepare('UPDATE practice_records SET archived = 1 WHERE question_id = ? AND is_correct = 0 AND archived = 0').run(questionId);
-          }
-        }
-        return json(res, 200, { ok: true, id: r.lastInsertRowid, removedFromWrong: correct === true });
-      }
-      // 统计（学习进度 AI 的数据源）：总数/正确率/按章节/近7天
-      // 参数: subject=真实科目(经 question_id 关联 tiku 判定); days=30|180|365 或 from+to(YYYY-MM-DD); 缺省不过滤
-      if (pathname === '/api/records/stats' && req.method === 'GET') {
-        const subject = url.searchParams.get('subject');
-        const days = Number(url.searchParams.get('days') || 0);
-        const from = url.searchParams.get('from');
-        const to = url.searchParams.get('to');
-        const tikuCond = subject ? "AND practice_records.question_id IN (SELECT tq.questionId FROM tiku.questions tq JOIN tiku.papers tp ON tp.id = tq.paperId WHERE tp.subjectName = ?)" : '';
-        const tikuParams = subject ? [subject] : [];
-        const timeCond = days > 0
-          ? `AND date(created_at) >= date('now','localtime','-${days} days')`
-          : (from ? `AND date(created_at) >= date(?)` : '');
-        const timeParams = from ? [from] : [];
-        const timeCond2 = to ? `AND date(created_at) <= date(?)` : '';
-        const timeParams2 = to ? [to] : [];
-        const total = pdb.prepare(`
-          SELECT COUNT(*) c, SUM(is_correct) ok, SUM(is_correct IS NOT NULL) graded FROM practice_records
-          WHERE 1=1 ${tikuCond} ${timeCond} ${timeCond2}
-        `).get(...tikuParams, ...timeParams, ...timeParams2);
-        // 错题 = 严格答错（is_correct=0），与错题本口径一致（主观题 is_correct=NULL 不计入；archived 已从错题本移除的不计）
-        const wrong = pdb.prepare(`
-          SELECT COUNT(*) c FROM practice_records WHERE is_correct = 0 AND archived = 0
-          ${tikuCond} ${timeCond} ${timeCond2}
-        `).get(...tikuParams, ...timeParams, ...timeParams2).c;
-        const byChapter = pdb.prepare(`
-          SELECT chapter, COUNT(*) c, SUM(is_correct) ok
-          FROM practice_records
-          WHERE 1=1 ${tikuCond} ${timeCond} ${timeCond2}
-          GROUP BY chapter ORDER BY c DESC LIMIT 20
-        `).all(...tikuParams, ...timeParams, ...timeParams2);
-        const last7 = pdb.prepare(`
-          SELECT date(created_at) d, COUNT(*) c, SUM(is_correct) ok
-          FROM practice_records WHERE created_at >= datetime('now','localtime','-7 days')
-          ${tikuCond} GROUP BY date(created_at) ORDER BY d
-        `).all(...tikuParams);
-        const daily = pdb.prepare(`
-          SELECT date(created_at) d, COUNT(*) c FROM practice_records
-          WHERE 1=1 ${tikuCond} ${timeCond} ${timeCond2}
-          GROUP BY date(created_at) ORDER BY d DESC LIMIT 30
-        `).all(...tikuParams, ...timeParams, ...timeParams2);
-        return json(res, 200, {
-          total: total.c || 0,
-          correct: total.ok || 0,
-          wrong,
-          rate: total.graded ? Math.round((total.ok / total.graded) * 100) : 0,
-          byChapter,
-          last7,
-          daily,
-        });
-      }
-      // 分组总览（5 大模块 + 未分类，供错题本页面上方 tab / 子模块列表）
-      if (pathname === '/api/records/wrong/groups' && req.method === 'GET') {
-        const rows = pdb.prepare(`
-          SELECT group_key g, sub_key s, COUNT(*) c FROM practice_records
-          WHERE is_correct = 0 AND archived = 0 GROUP BY group_key, sub_key
-        `).all();
-        return json(res, 200, buildSourceGroups(rows));
-      }
-      // 服务端错题本（跨设备同步；联表 tiku.db 取题目内容；archived 标记移除但保留历史）
-      if (pathname === '/api/records/wrong' && req.method === 'GET') {
-        const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 50), 1), 200);
-        const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
-        // 来源归档过滤：group=大模块（''=未分类；不传=全部），sub=子模块（缺省=该大模块全部）
-        const hasGroup = url.searchParams.has('group');
-        const group = url.searchParams.get('group') ?? '';
-        const sub = url.searchParams.get('sub') ?? '';
-        const groupCond = hasGroup ? 'AND group_key = ?' : '';
-        const subCond = sub !== '' ? 'AND sub_key = ?' : '';
-        const params = hasGroup ? [group, ...(sub !== '' ? [sub] : []), limit, offset] : [limit, offset];
-        const rows = pdb.prepare(`
-          SELECT id, question_id, subject, chapter, selected, created_at
-          FROM practice_records WHERE is_correct = 0 AND archived = 0 ${groupCond} ${subCond}
-          ORDER BY id DESC LIMIT ? OFFSET ?
-        `).all(...params);
-        const list = rows.map((r) => {
-          let q = null;
-          if (String(r.question_id).startsWith('custom-')) {
-            // 自定义题：题面从 custom_questions 取
-            const cid = Number(String(r.question_id).replace(/^custom-/, ''));
-            const cr = pdb.prepare('SELECT prompt, images FROM custom_questions WHERE id = ?').get(cid);
-            if (cr) q = { content: cr.prompt + (parseImages(cr.images).length ? ' [图]' : ''), type: 'custom' };
-          } else {
-            q = qQuestionById.get(r.question_id);
-          }
-          let myAnswer = r.selected;
-          try { const arr = JSON.parse(r.selected); if (Array.isArray(arr)) myAnswer = arr.slice().sort((a, b) => a - b).join(','); } catch { /* 保持原样 */ }
-          return {
-            id: r.id,
-            questionId: r.question_id,
-            available: !!q,   // 题库中已不存在的题（历史遗留）标记为不可重做
-            subject: r.subject,
-            chapter: r.chapter,
-            myAnswer,
-            answer: q && q.answer != null ? String(q.answer) : '',
-            answerIndex: q && Number.isFinite(q.answerIndex) ? q.answerIndex : -1,
-            time: r.created_at,
-            content: q ? q.content.slice(0, 80) : null,
-            type: q ? q.type : null,
-          };
-        });
-        // 返回总数（标题显示真实错题数）+ 分页游标，前端可"加载更多"
-        const total = pdb.prepare(`SELECT COUNT(*) n FROM practice_records WHERE is_correct = 0 AND archived = 0 ${groupCond} ${subCond}`).get(...(hasGroup ? [group, ...(sub !== '' ? [sub] : [])] : [])).n;
-        return json(res, 200, { list, total, offset, limit, hasMore: offset + list.length < total });
-      }
-      // 清空错题（软删除：archived=1，统计历史保留；按 id 单条移除；questionId 按题移除；subject 指定时只清该模块）
-      if (pathname === '/api/records/wrong' && req.method === 'DELETE') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
-        const { id, questionId, subject, group } = JSON.parse(body || '{}');
-        if (id) pdb.prepare('UPDATE practice_records SET archived = 1 WHERE id = ?').run(id);
-        else if (questionId) pdb.prepare('UPDATE practice_records SET archived = 1 WHERE question_id = ? AND is_correct = 0 AND archived = 0').run(questionId);
-        else if (group != null) pdb.prepare('UPDATE practice_records SET archived = 1 WHERE group_key = ? AND is_correct = 0 AND archived = 0').run(group);
-        else if (subject) pdb.prepare('UPDATE practice_records SET archived = 1 WHERE is_correct = 0 AND subject = ?').run(subject);
-        else pdb.prepare('UPDATE practice_records SET archived = 1 WHERE is_correct = 0').run();
-        return json(res, 200, { ok: true });
+      // 界面和两端复用记录路由。只给记录接口开放与本地对应的读写操作。
+      if ((req.method==='GET' && ['/api/essays', '/api/essays/stats'].includes(pathname)) ||
+          (req.method==='POST' && pathname==='/api/essays') ||
+          (req.method==='GET' && /^\/api\/records\/(stats|papers|chapters|kp-done|weekly|study-payload|wrong(?:\/groups)?)$/.test(pathname)) ||
+          (req.method==='POST' && ['/api/check/batch','/api/records','/api/records/batch','/api/records/prune-stale'].includes(pathname)) ||
+          (req.method==='DELETE' && pathname==='/api/records/wrong')) {
+        try {
+          const raw=await readText(req,1024*1024);
+          if(req.method!=='GET' && raw)JSON.parse(raw);
+          if(req.method==='DELETE' && !raw)return err(res,400,'请指定要移出的错题');
+          const result=await handleRecords(pathname+url.search,{method:req.method,body:raw});
+          return json(res,200,result);
+        } catch(error) { return err(res,error.status===413?413:400,error.message); }
       }
       // 一键整理：错题本/收藏/笔记 全部按题目真实来源重新归档（幂等可重复；老用户历史数据回填 group_key/sub_key）
       if (pathname === '/api/organize' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const { target } = JSON.parse(body || '{}');
         const tables = {
           wrong: { table: 'practice_records', where: ' WHERE is_correct = 0 AND archived = 0' },
@@ -2434,7 +1060,7 @@ const server = http.createServer(async (req, res) => {
         if (!a) return err(res, 404, 'AI 不存在');
         const k = String(a.api_key || '');
         if (k) {
-          a.api_key_masked = k.length > 8 ? `${k.slice(0, 4)}…${k.slice(-4)}` : '****';
+          a.api_key_masked = '****';
           a.api_key = '';
         }
         return json(res, 200, a);
@@ -2443,8 +1069,7 @@ const server = http.createServer(async (req, res) => {
       // prompt/skill 变化会清空题目解析缓存，否则改完提示词看到的还是旧解析）
       if (pathname.match(/^\/api\/ai\/agents\/\d+$/) && req.method === 'PUT') {
         const id = Number(pathname.split('/')[4]);
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const fields = JSON.parse(body || '{}');
         const r = updateAgent(id, fields);
         if (r.error) return err(res, 400, r.error);
@@ -2462,11 +1087,10 @@ const server = http.createServer(async (req, res) => {
       // 模型列表代理（Web 浏览器直连第三方网关被 CORS 拦截时的兜底；
       // 服务端 node fetch 无 CORS；App 端走 CapacitorHttp 直连无需此代理）
       if (pathname === '/api/ai/models-proxy' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const { baseUrl, apiKey } = JSON.parse(body || '{}');
         let base = String(baseUrl || '').trim().replace(/\/+$/, '');
-        if (!base) return err(res, 400, '请先填写 Base URL');
+        if (!aiUrl(base)) return err(res,400,urlMessage);
         base = base.replace(/\/chat\/completions$/, '');
         const cands = [`${base}/models`];
         if (!/\/v1$/.test(base)) cands.push(`${base}/v1/models`);
@@ -2475,7 +1099,7 @@ const server = http.createServer(async (req, res) => {
           try {
             const ctrl = new AbortController();
             const t = setTimeout(() => ctrl.abort(), 30000);
-            const resp = await fetch(u, {
+            const resp = await fetch(u, {redirect:'error',
               headers: { Accept: 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
               signal: ctrl.signal,
             });
@@ -2504,8 +1128,7 @@ const server = http.createServer(async (req, res) => {
       // 测试调用（用当前配置真实调用一次 LLM）
       if (pathname.match(/^\/api\/ai\/agents\/\d+\/test$/) && req.method === 'POST') {
         const id = Number(pathname.split('/')[4]);
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const { content } = JSON.parse(body || '{}');
         const agent = getAgent(id);
         if (!agent) return err(res, 404, 'AI 不存在');
@@ -2521,8 +1144,7 @@ const server = http.createServer(async (req, res) => {
       }
       // 新增/覆盖技能（同名 = 覆盖）；被智能体引用时清空解析缓存（覆盖前的旧技能内容仍在缓存里）
       if (pathname === '/api/skills' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const r = addUserSkill(JSON.parse(body || '{}'));
         if (r.error) return err(res, 400, r.error);
         if (r.referenced) {
@@ -2542,11 +1164,10 @@ const server = http.createServer(async (req, res) => {
       }
       // URL 代理拉取（Web 浏览器直连被 CORS 挡住时的兜底；App 端走 CapacitorHttp 直连无此问题）
       if (pathname === '/api/skills/fetch' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const { url } = JSON.parse(body || '{}');
         const u = String(url || '').trim();
-        if (!/^https?:\/\//i.test(u)) return err(res, 400, '仅支持 http(s) 链接');
+        if (!serviceUrl(u,{query:true}))return err(res,400,'仅支持 HTTPS 下载链接');
         try {
           const ctrl = new AbortController();
           const t = setTimeout(() => ctrl.abort(), 30000);
@@ -2573,8 +1194,7 @@ const server = http.createServer(async (req, res) => {
       // 行测 AI 解析（真实调用行测解析 AI，按题目 + 作答情况生成解析）
       // 围绕当前题目的追问（带题目、答案、解析和对话历史）
       if (pathname === '/api/ai/chat' && req.method === 'POST') {
-        let rawChat = '';
-        for await (const chunk of req) rawChat += chunk;
+        const rawChat = await readText(req);
         const body = JSON.parse(rawChat || '{}');
         const agent = getAgent('xingce-explainer');
         if (!agent || !agent.api_key) return json(res, 200, { notice: '行测解析 AI 尚未配置 api_key，请到「AI 设置」页面填写后重试。', content: null });
@@ -2583,7 +1203,7 @@ const server = http.createServer(async (req, res) => {
         if (qd && String(qd.content || '').trim()) {
           q = { content: String(qd.content), options: JSON.stringify(Array.isArray(qd.options) ? qd.options : []), answer: String(qd.answer || ''), analysis: String(qd.analysis || ''), material: String(qd.material || '') };
         } else if (body.questionId != null) {
-          q = qQuestionById.get(body.questionId);
+          q = readQuestionRow(tikuReader,body.questionId,body.paperId);
         }
         if (!q) return err(res, 404, '题目不存在，无法继续追问');
         const strip = (s) => String(s || '').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/&quot;/g, '"');
@@ -2604,9 +1224,8 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { content: r.content });
       }
       if (pathname === '/api/ai/explain' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
-        const { questionId, selected, correct, questionData } = JSON.parse(body || '{}');
+        const body = await readText(req);
+        const { questionId, paperId, selected, correct, questionData } = JSON.parse(body || '{}');
         if (questionId == null && !(questionData && (questionData.content || questionData.prompt))) return err(res, 400, '缺少 questionId');
         const agent = getAgent('xingce-explainer');
         if (!agent || !agent.api_key) {
@@ -2644,13 +1263,14 @@ const server = http.createServer(async (req, res) => {
             };
           }
         } else {
-          q = qQuestionById.get(questionId);
+          q = readQuestionRow(tikuReader, questionId, paperId);
         }
         if (!q) return err(res, 404, '题目不存在');
         // 缓存键：题 + 作答（selected/correct 归一化；同一题同一作答只调一次 LLM）
-        const selKey = selected == null ? 'none' : JSON.stringify((Array.isArray(selected) ? selected : [selected]).map(Number));
+        const selKey = JSON.stringify([q.paperId ?? null, selected == null ? null : [selected].flat()]);
+        const cacheable = !questionData && !String(questionId).startsWith('custom-');
         const corKey = correct == null ? 'none' : (correct ? 'true' : 'false');
-        const hit = pdb.prepare('SELECT content, image_note, model FROM ai_explains WHERE question_id = ? AND selected = ? AND correct = ?')
+        const hit = cacheable && pdb.prepare('SELECT content, image_note, model FROM ai_explains WHERE question_id = ? AND selected = ? AND correct = ?')
           .get(questionId, selKey, corKey);
         if (hit) {
           return json(res, 200, {
@@ -2675,9 +1295,9 @@ const server = http.createServer(async (req, res) => {
         let materialImgCount = 0;
         let materialImgOk = 0;
         try {
-          const mm = pdb.prepare('SELECT material_id FROM q_material_map WHERE question_id = ? LIMIT 1').get(questionId);
-          if (mm && mm.material_id != null) {
-            const mt = pdb.prepare('SELECT content FROM q_materials WHERE material_id = ? LIMIT 1').get(mm.material_id);
+          const mm = !q.material && q.subject && pdb.prepare('SELECT material_id FROM q_material_map WHERE subject = ? AND question_id = ? ORDER BY material_id LIMIT 1').get(q.subject, questionId);
+          if (q.material || mm?.material_id != null) {
+            const mt = q.material ? {content:q.material} : pdb.prepare('SELECT content FROM q_materials WHERE subject = ? AND material_id = ? LIMIT 1').get(q.subject, mm.material_id);
             if (mt && mt.content) {
               materialImgCount = (mt.content.match(/<img/g) || []).length;
               const mimgRe = /<img[^>]+src=["']([^"']+)["']/g;
@@ -2715,10 +1335,11 @@ const server = http.createServer(async (req, res) => {
         if (hasImage) {
           const downloads = await Promise.all(imgUrls.slice(0, 4).map(async (u) => {
             try {
-              if (!/^https?:\/\//i.test(u)) return null;
+              const source=pictureReference(u);
+              if(!source)return null;
               const ctrl = new AbortController();
               const t = setTimeout(() => ctrl.abort(), 10000);
-              const r = await fetch(u, { signal: ctrl.signal });
+              const r = await fetch(source.href, { signal:ctrl.signal, redirect:'error' });
               clearTimeout(t);
               if (!r.ok) return null;
               const len = parseInt(r.headers.get('content-length') || '0', 10);
@@ -2730,10 +1351,11 @@ const server = http.createServer(async (req, res) => {
           }));
           const matDownloads = await Promise.all(materialImgUrls.slice(0, 3).map(async (u) => {
             try {
-              if (!/^https?:\/\//i.test(u)) return null;
+              const source=pictureReference(u);
+              if(!source)return null;
               const ctrl = new AbortController();
               const t = setTimeout(() => ctrl.abort(), 10000);
-              const r = await fetch(u, { signal: ctrl.signal });
+              const r = await fetch(source.href, { signal:ctrl.signal, redirect:'error' });
               clearTimeout(t);
               if (!r.ok) return null;
               const len = parseInt(r.headers.get('content-length') || '0', 10);
@@ -2747,9 +1369,7 @@ const server = http.createServer(async (req, res) => {
           const imgs = [...downloads, ...matDownloads].filter(Boolean);
           if (imgs.length) {
             const imgAgent = getAgent('image-reader');
-            const model = (imgAgent && imgAgent.model) || 'glm-4v-flash';
-            const key = (imgAgent && imgAgent.api_key) || agent.api_key;
-            const baseUrl = (imgAgent && imgAgent.base_url) || agent.base_url;
+            const {model='glm-4v-flash',api_key:key,base_url:baseUrl}=visionAgent(imgAgent,agent);
             const v = await callVision(key, baseUrl, model, imgs);
             imageNote = v.content
               ? `【图片转写（AI 识图）】\n${v.content}`
@@ -2790,15 +1410,14 @@ const server = http.createServer(async (req, res) => {
         if (r.error) return json(res, 200, { notice: r.error, content: null });
         // 落库缓存：同一题同一作答下次秒回，不重复花钱
         try {
-          pdb.prepare('INSERT OR REPLACE INTO ai_explains (question_id, selected, correct, content, image_note, model) VALUES (?, ?, ?, ?, ?, ?)')
+          if (cacheable) pdb.prepare('INSERT OR REPLACE INTO ai_explains (question_id, selected, correct, content, image_note, model) VALUES (?, ?, ?, ?, ?, ?)')
             .run(questionId, selKey, corKey, r.content, imageNote || null, agent.model || '');
         } catch {}
         return json(res, 200, { notice: '解析完成', content: r.content, imageNote: imageNote || null, cached: false });
       }
       // ---- 识图导入作答（OCR）：拍照/上传答案图片 → 视觉AI 识别成文字 ----
       if (pathname === '/api/ai/ocr' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const { image, subject } = JSON.parse(body || '{}'); // data:image/...;base64,xxx
         if (!image || !image.startsWith('data:image')) return err(res, 400, '缺少图片（data URL）');
         const m = image.match(/^data:(image\/[a-z+]+);base64,(.+)$/i);
@@ -2808,9 +1427,7 @@ const server = http.createServer(async (req, res) => {
         // 2026-08-15：识图统一走合并后的「识图转写员」（image-reader），申论/综应手写作答与行测图形图表同用一模型
         const imgAgent = getAgent('image-reader');
         const agent = getAgent('xingce-explainer') || {};
-        const model = (imgAgent && imgAgent.model) || 'glm-4v-flash';
-        const key = (imgAgent && imgAgent.api_key) || agent.api_key;
-        const baseUrl = (imgAgent && imgAgent.base_url) || agent.base_url;
+        const {model='glm-4v-flash',api_key:key,base_url:baseUrl}=visionAgent(imgAgent,agent);
         if (!key || !baseUrl) {
           return json(res, 200, { notice: '识图 AI 尚未配置 api_key，请到「AI 设置」页面填写后重试。', text: null });
         }
@@ -2826,8 +1443,7 @@ const server = http.createServer(async (req, res) => {
       // ---- 自定义题库：题目筛选整理（custom-question-parser） ----
       // 纯文本 → 文本模型结构化；带图片 → 视觉模型直接看图出结构化 JSON（AI 优先，失败自动降级 OCR→文本结构化）
       if (pathname === '/api/ai/structure' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
+        const body = await readText(req);
         const { text, image } = JSON.parse(body || '{}');
         const agent = getAgent('custom-question-parser');
         if (!agent) return json(res, 200, { notice: '题目解析员未启用，请到 AI 设置页配置', text: null });
@@ -2899,9 +1515,8 @@ const server = http.createServer(async (req, res) => {
       }
       // 申论 AI 批改（真实调用申论批改 AI）
       if (pathname === '/api/ai/grade' && req.method === 'POST') {
-        let body = '';
-        for await (const chunk of req) body += chunk;
-        const { questionId, content, material } = JSON.parse(body || '{}');
+        const body = await readText(req);
+        const { questionId, paperId, content, material } = JSON.parse(body || '{}');
         const agent = getAgent('shenlun-grader');
         if (!agent || !agent.api_key) {
           return json(res, 200, {
@@ -2909,12 +1524,13 @@ const server = http.createServer(async (req, res) => {
             score: null,
           });
         }
-        const q = questionId ? qQuestionById.get(questionId) : null;
+        const q = questionId ? readQuestionRow(tikuReader, questionId, paperId) : null;
+        if (questionId && !q) return err(res, 404, '题目不存在或与试卷不符');
         // 从题干提取分值（如"（15分）"）
         const scoreMatch = (q?.content || '').match(/[（(]\s*(\d{1,2})\s*分\s*[）)]/);
         const fullScore = scoreMatch ? scoreMatch[1] : null;
         // 自动关联给定材料（优先请求参数，其次查材料缓存）
-        let materialText = material || '';
+        let materialText = material || q?.material || '';
         let materialFrom = material ? 'request' : null;
         if (!materialText && q && q.paperId) {
           // 新分块库优先（按题干引用的"给定资料N"精确取块；否则全卷合并）
@@ -2937,9 +1553,9 @@ const server = http.createServer(async (req, res) => {
           // 综应等主观题：材料可能走 practice.db 的 q_material_map → q_materials（申论 PDF 体系查不到时回退）
           if (!materialText) {
             try {
-              const mm = pdb.prepare('SELECT material_id FROM q_material_map WHERE question_id = ? LIMIT 1').get(questionId);
+              const mm = pdb.prepare('SELECT material_id FROM q_material_map WHERE subject = ? AND question_id = ? ORDER BY material_id LIMIT 1').get(q.subject,questionId);
               if (mm && mm.material_id != null) {
-                const mt = pdb.prepare('SELECT content FROM q_materials WHERE material_id = ? LIMIT 1').get(mm.material_id);
+                const mt = pdb.prepare('SELECT content FROM q_materials WHERE subject = ? AND material_id = ? LIMIT 1').get(q.subject,mm.material_id);
                 if (mt && mt.content) {
                   materialText = mt.content
                     .replace(/<br\s*\/?>/gi, '\n')
@@ -2970,26 +1586,33 @@ const server = http.createServer(async (req, res) => {
       }
       return err(res, 404, '接口不存在');
     } catch (e) {
-      return err(res, 500, `服务器错误: ${e.message}`);
+      if(e.status===413) return err(res,413,'请求内容超过限制');
+      if(e instanceof SyntaxError) return err(res,400,'请求格式有误');
+      console.error('处理本地请求失败', e.code || e.name);
+      return err(res,500,'处理请求失败，请检查本机服务日志');
     }
   }
 
-  // ---- 静态文件 ----
-  let file = path.join(PUBLIC_DIR, pathname === '/' ? 'index.html' : pathname);
-  if (!file.startsWith(PUBLIC_DIR)) return err(res, 403, '禁止访问');
-  if (fs.existsSync(file) && fs.statSync(file).isDirectory()) {
-    const idx = path.join(file, 'index.html');
-    file = fs.existsSync(idx) ? idx : path.join(PUBLIC_DIR, 'index.html');
-  } else if (!fs.existsSync(file)) {
-    file = path.join(PUBLIC_DIR, 'index.html');
-  }
-  const ext = path.extname(file).toLowerCase();
-  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
-  fs.createReadStream(file).pipe(res);
+  if(!['GET','HEAD'].includes(req.method))return err(res,405,'请求方法无效');
+  let file;
+  try { file=publicFile(PUBLIC_DIR,pathname); } catch { file=null; }
+  if(!file)return err(res,404,'文件不存在');
+  const ext=path.extname(file).toLowerCase();
+  res.setHeader('Content-Type', MIME[ext] || 'application/octet-stream');
+  if(req.method==='HEAD')return res.end();
+  const stream=fs.createReadStream(file);
+  stream.on('error',()=>res.headersSent ? res.destroy() : err(res,404,'无法读取文件'));
+  res.on('close',()=>stream.destroy());
+  stream.pipe(res);
 });
 
-server.listen(PORT, () => {
-  console.log(`✅ 考公刷题服务已启动: http://localhost:${PORT}`);
+server.listen(PORT, HOST, () => {
+  if(testing) {
+    process.on('disconnect',()=>server.close(()=>process.exit(0)));
+    process.send({port:server.address().port,inMemory:PRACTICE_DB===':memory:' &&
+      pdb.prepare('PRAGMA database_list').get().file===''});
+  }
+  console.log(`✅ 考公刷题服务已启动: http://${HOST}:${server.address().port}`);
   console.log(`   题库: ${DB_FILE}`);
 });
 

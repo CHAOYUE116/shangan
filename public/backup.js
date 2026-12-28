@@ -5,19 +5,28 @@
  * 设计说明见项目根「备份方案」：
  *   - 只备份用户数据（records/favorites/notes/custom_banks/skills/agents/prefs）
  *   - 不备份题库、AI 解析缓存、图形题缓存（可重建）
- *   - AI api_key 默认脱敏，用户勾选后才明文导出
+ *   - AI api_key 默认脱敏，用户勾选后才加密迁移
  *   - 自动备份写应用私有目录（Directory.Data），保留最近 4 份
  *
  * 本文件同时导出纯函数（merge/validate/checksum）供 node --test 单测。
  */
 'use strict';
 
-export const FORMAT = 'kaogong-backup';
-export const FORMAT_VERSION = 1;
-export const APP_VERSION = '0.2.5';
+import { DEFAULT_VERSION as STORE_VERSION } from './idb-store.js';
+import { bytesToBase64, base64ToBytes, encryptBackup, decryptBackup, protectLocalConfig, readLocalConfig } from './lib/backup-crypto.js';
+export { bytesToBase64 } from './lib/backup-crypto.js';
 
-const DATA_STORES = ['records', 'favorites', 'notes', 'custom_batches', 'custom_questions'];
-const PREF_KEYS = ['theme', 'custom_practice_cfg', 'sg_review_v1', 'sg_session_v1', 'sg_last_subject', 'sg_profile'];
+export const FORMAT = 'kaogong-backup';
+export const FORMAT_VERSION = 2;
+export const APP_VERSION = '1.0.1';
+
+const TABLES = {
+  records: ['records','records'], favorites: ['favorites','favorites'], notes: ['notes','notes'],
+  essays: ['essays','essays'], customBatches: ['custom_batches','batches'], customQuestions: ['custom_questions','questions'],
+};
+const PREF_KEYS = ['theme', 'custom_practice_cfg', 'sg_review_v1', 'sg_session_v1', 'sg_last_subject', 'sg_profile',
+  'sg_exam_history_v1', 'sg_diag_v1', 'sg_diag_skipped', 'sg_plan_v1', 'sg_settings_v1', 'sg_pol_read_v1',
+  'sg_theta_v1', 'sg_last', 'sg_last_round_rate', 'sg_review_spread_v1', 'sg_review_backfilled'];
 const PREF_PREFIXES = ['custom_bank_mode:', 'custom_bank_count:'];
 const AUTO_KEEP = 4;
 const AUTO_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -28,7 +37,7 @@ const AUTO_DIR = 'backups';
 const PRE_IMPORT_NAME = 'pre-import-latest.json';
 const AGENTS_KEY = 'ai_agents_v1';
 
-let memorySnapshot = null; // 浏览器（无 Filesystem）模式下的导入前快照，仅当前会话可撤销
+const memorySnapshots = new WeakMap(); // 仅供没有 IndexedDB 的测试适配器使用
 
 // ---------- 基础工具 ----------
 
@@ -61,22 +70,6 @@ export async function sha256Hex(text) {
   }
   const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-export function bytesToBase64(bytes) {
-  let bin = '';
-  const CHUNK = 0x8000;
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
-  }
-  return btoa(bin);
-}
-
-function base64ToBytes(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
 }
 
 async function gzipBytes(bytes) {
@@ -114,7 +107,7 @@ function loadAgentsRaw() {
   } catch { return {}; }
 }
 
-/** 智能体配置：默认把 api_key 置空并标记 has_key，勾选后才明文导出 */
+/** 智能体配置：默认把 api_key 置空并标记 has_key，勾选后才加密迁移 */
 function exportAgents(includeKeys) {
   const raw = loadAgentsRaw();
   return Object.keys(raw).map((id) => {
@@ -156,20 +149,17 @@ export async function collectData(store, opts = {}) {
   const includeImages = opts.includeImages !== false;
   const includeKeys = opts.includeKeys === true;
   const records = await store.getAll('records');
+  const essays = await store.getAll('essays');
   const favorites = await store.getAll('favorites');
   const notes = await store.getAll('notes');
   const customBatches = await store.getAll('custom_batches');
   let customQuestions = await store.getAll('custom_questions');
   if (!includeImages) customQuestions = customQuestions.map((q) => ({ ...q, images: [] }));
 
-  let skills = [];
-  try {
-    const mod = await import('./ai-local.js');
-    skills = await mod.exportUserSkills();
-  } catch { /* 技能库不可用时不影响其他数据 */ }
-
+  const skills = typeof indexedDB === 'undefined' ? [] : await (await import('./ai-local.js')).exportUserSkills();
   return {
     records,
+    essays,
     favorites,
     notes,
     customBatches,
@@ -191,6 +181,7 @@ export function countImages(customQuestions) {
 export function makeCounts(data) {
   return {
     records: (data.records || []).length,
+    essays: (data.essays || []).length,
     favorites: (data.favorites || []).length,
     notes: (data.notes || []).length,
     customBatches: (data.customBatches || []).length,
@@ -209,6 +200,10 @@ export async function buildPayloadFromData(data, opts = {}) {
     formatVersion: FORMAT_VERSION,
     exportedAt: new Date().toISOString(),
     appVersion: APP_VERSION,
+    dbVersion: globalThis.NativeDB?.getDbVersion?.() || null,
+    storeVersion: STORE_VERSION,
+    sections: Object.keys(data),
+
     device: typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '',
     options: {
       includeImages: opts.includeImages !== false,
@@ -231,13 +226,13 @@ export async function validatePayload(payload) {
   if (!payload || typeof payload !== 'object') throw new Error('备份文件内容为空或格式错误');
   if (payload.format !== FORMAT) throw new Error('这不是上岸的备份文件');
   const ver = Number(payload.formatVersion);
-  if (!Number.isFinite(ver) || ver < 1) throw new Error('备份文件版本号无效');
+  if (!Number.isSafeInteger(ver) || ver < 1) throw new Error('备份文件版本号无效');
   if (ver > FORMAT_VERSION) throw new Error(`备份版本 ${ver} 高于当前 App 支持的 ${FORMAT_VERSION}，请先升级 App`);
-  if (!payload.data || typeof payload.data !== 'object') throw new Error('备份文件缺少 data 字段');
-  for (const k of ['records', 'favorites', 'notes', 'customBatches', 'customQuestions', 'skills', 'agents']) {
+  if (!payload.data || typeof payload.data !== 'object' || Array.isArray(payload.data)) throw new Error('备份文件缺少 data 字段');
+  for (const k of [...Object.keys(TABLES), 'skills', 'agents']) {
     if (payload.data[k] != null && !Array.isArray(payload.data[k])) throw new Error(`data.${k} 不是数组`);
   }
-  if (payload.data.prefs != null && typeof payload.data.prefs !== 'object') throw new Error('data.prefs 格式错误');
+  if (payload.data.prefs != null && (typeof payload.data.prefs !== 'object' || Array.isArray(payload.data.prefs))) throw new Error('data.prefs 格式错误');
   if (!payload.checksum) throw new Error('备份文件缺少校验值，无法确认完整性');
   const actual = await sha256Hex(JSON.stringify(payload.data));
   if (actual !== payload.checksum) throw new Error('校验失败：备份文件可能已损坏或被修改');
@@ -246,185 +241,22 @@ export async function validatePayload(payload) {
 
 // ---------- 合并计划 ----------
 
-/** 记录去重键：同题、同卷、同一秒视为同一次作答 */
-export function recordKey(r) {
-  return `${r.question_id}|${r.paper_id ?? ''}|${Math.floor((Number(r.created_at) || 0) / 1000)}`;
-}
+import { buildPlan } from './lib/backup-plan.js';
+export { buildPlan, questionHash, recordKey } from './lib/backup-plan.js';
 
-/** 自定义题内容指纹（不含 id/batch_id） */
-export function questionHash(q) {
-  return `${String(q.prompt || '')}\u0000${String(q.answer || '')}\u0000${JSON.stringify(q.options || [])}`;
-}
-
-function noteTime(n) {
-  const v = Number(n && (n.updated_at || n.created_at));
-  return Number.isFinite(v) ? v : 0;
-}
-
-/**
- * 计算导入计划（纯函数，便于单测）。
- * @param {{records:Array, favorites:Array, notes:Array, customBatches:Array, customQuestions:Array}} current
- * @param {object} data 备份里的 data
- */
-export function buildPlan(current, data) {
-  const plans = {
-    records: { rows: [], add: 0, skip: 0 },
-    favorites: { rows: [], add: 0, skip: 0 },
-    notes: { rows: [], add: 0, update: 0, skip: 0 },
-    batches: { rows: [], add: 0, skip: 0 },
-    questions: { rows: [], add: 0, skip: 0 },
-    skills: { rows: [], add: 0, skip: 0 },
-    agents: { rows: [], add: 0, skip: 0 },
-    prefs: { rows: [], add: 0, skip: 0 },
-  };
-
-  // 做题记录
-  const recSeen = new Set((current.records || []).map(recordKey));
-  for (const r of data.records || []) {
-    if (!r || r.question_id == null) { plans.records.skip++; continue; }
-    const k = recordKey(r);
-    if (recSeen.has(k)) { plans.records.skip++; continue; }
-    recSeen.add(k);
-    plans.records.rows.push(r);
-    plans.records.add++;
-  }
-
-  // 收藏（一题一条）
-  const favSeen = new Set((current.favorites || []).map((f) => String(f.question_id)));
-  for (const f of data.favorites || []) {
-    if (!f || f.question_id == null) { plans.favorites.skip++; continue; }
-    const k = String(f.question_id);
-    if (favSeen.has(k)) { plans.favorites.skip++; continue; }
-    favSeen.add(k);
-    plans.favorites.rows.push(f);
-    plans.favorites.add++;
-  }
-
-  // 笔记（一题一条，较新的 updated_at 覆盖）
-  const noteMap = new Map((current.notes || []).map((n) => [String(n.question_id), n]));
-  for (const n of data.notes || []) {
-    if (!n || n.question_id == null) { plans.notes.skip++; continue; }
-    const k = String(n.question_id);
-    const old = noteMap.get(k);
-    if (!old) {
-      noteMap.set(k, n);
-      plans.notes.rows.push(n);
-      plans.notes.add++;
-    } else if (noteTime(n) > noteTime(old)) {
-      noteMap.set(k, n);
-      plans.notes.rows.push(n);
-      plans.notes.update++;
-    } else {
-      plans.notes.skip++;
-    }
-  }
-
-  // 自定义题库：批次按 name+subject 匹配；题目按内容指纹去重
-  let nextBatchId = Math.max(0, ...(current.customBatches || []).map((b) => Number(b.id) || 0)) + 1;
-  const batchIdMap = new Map();
-  for (const b of data.customBatches || []) {
-    if (!b || b.id == null) { plans.batches.skip++; continue; }
-    const oldB = (current.customBatches || []).find(
-      (x) => String(x.name || '').trim() === String(b.name || '').trim()
-        && String(x.subject || '') === String(b.subject || '')
-    );
-    if (oldB) {
-      batchIdMap.set(Number(b.id), Number(oldB.id));
-      plans.batches.skip++;
-    } else {
-      const nid = nextBatchId++;
-      batchIdMap.set(Number(b.id), nid);
-      plans.batches.rows.push({ ...b, id: nid });
-      plans.batches.add++;
-    }
-  }
-
-  let nextQId = Math.max(0, ...(current.customQuestions || []).map((q) => Number(q.id) || 0)) + 1;
-  const qSeen = new Set((current.customQuestions || []).map((q) => `${Number(q.batch_id)}|${questionHash(q)}`));
-  for (const q of data.customQuestions || []) {
-    if (!q) { plans.questions.skip++; continue; }
-    const bid = batchIdMap.get(Number(q.batch_id));
-    if (bid == null) { plans.questions.skip++; continue; }
-    const k = `${bid}|${questionHash(q)}`;
-    if (qSeen.has(k)) { plans.questions.skip++; continue; }
-    qSeen.add(k);
-    plans.questions.rows.push({ ...q, id: nextQId++, batch_id: bid });
-    plans.questions.add++;
-  }
-
-  // 技能（按名字）
-  const skillSeen = new Set((current.skills || []).map((s) => String(s.name)));
-  for (const s of data.skills || []) {
-    if (!s || !s.name) { plans.skills.skip++; continue; }
-    const k = String(s.name);
-    if (skillSeen.has(k)) { plans.skills.skip++; continue; }
-    skillSeen.add(k);
-    plans.skills.rows.push(s);
-    plans.skills.add++;
-  }
-
-  // 智能体（按 id，保留本机配置与 key）
-  const agentSeen = new Set((current.agents || []).map((a) => String(a.id)));
-  for (const a of data.agents || []) {
-    if (!a || a.id == null) { plans.agents.skip++; continue; }
-    const k = String(a.id);
-    if (agentSeen.has(k)) { plans.agents.skip++; continue; }
-    agentSeen.add(k);
-    plans.agents.rows.push(a);
-    plans.agents.add++;
-  }
-
-  // 偏好设置
-  const prefMap = current.prefs || {};
-  for (const [k, v] of Object.entries(data.prefs || {})) {
-    if (Object.prototype.hasOwnProperty.call(prefMap, k)) { plans.prefs.skip++; continue; }
-    plans.prefs.rows.push([k, v]);
-    plans.prefs.add++;
-  }
-
-  return plans;
-}
-
-/** 读取当前数据并生成导入计划（供 UI 预览） */
 export async function planImport(store, data, mode = 'merge') {
-  if (mode === 'replace') {
-    return buildPlan({ records: [], favorites: [], notes: [], customBatches: [], customQuestions: [], skills: [], agents: [], prefs: {} }, data);
-  }
-  return buildPlan(await collectData(store, { includeImages: true, includeKeys: false }), data);
+  const current = mode === 'replace' ? {} : await collectData(store, { includeImages: true });
+  return buildPlan(current, data, mode);
 }
 
 // ---------- 导入执行 ----------
 
-async function writePreImportSnapshot(store) {
-  const payload = await buildPayload(store, { includeImages: true, includeKeys: true });
-  memorySnapshot = payload;
-  const FS = capPlugin('Filesystem');
-  if (!FS) return;
-  try {
-    const text = JSON.stringify(payload);
-    const bytes = new TextEncoder().encode(text);
-    let data = text;
-    let name = PRE_IMPORT_NAME;
-    if (bytes.length > 4 * 1024 * 1024) {
-      const gz = await gzipBytes(bytes);
-      if (gz) { data = bytesToBase64(gz); name = PRE_IMPORT_NAME + '.gz'; }
-    }
-    await FS.mkdir({ path: AUTO_DIR, directory: 'DATA', recursive: true }).catch(() => {});
-    await FS.writeFile({
-      path: `${AUTO_DIR}/${name}`,
-      data,
-      directory: 'DATA',
-      ...(name.endsWith('.gz') ? {} : { encoding: 'utf8' }),
-    });
-    if (name !== PRE_IMPORT_NAME) {
-      await FS.deleteFile({ path: `${AUTO_DIR}/${PRE_IMPORT_NAME}`, directory: 'DATA' }).catch(() => {});
-    }
-  } catch (e) {
-    console.warn('[backup] 导入前快照写入失败（仍保留内存快照）', e);
-  }
-}
-
-async function readPreImportSnapshot() {
+async function readPreImportSnapshot(store = getStore()) {
+  if (store?.journalRead) {
+    const current = await store.journalRead('undo');
+    if (current !== undefined) return current;
+  } else if (memorySnapshots.has(store)) return memorySnapshots.get(store);
+  // 只读兼容旧版设备的导入前快照，新的恢复点不再写入明文文件。
   const FS = capPlugin('Filesystem');
   if (FS) {
     for (const name of [PRE_IMPORT_NAME, PRE_IMPORT_NAME + '.gz']) {
@@ -443,94 +275,289 @@ async function readPreImportSnapshot() {
       } catch { /* 试下一个 */ }
     }
   }
-  return memorySnapshot;
+  return null;
 }
 
-export async function hasUndoSnapshot() {
-  return !!(await readPreImportSnapshot());
+export async function hasUndoSnapshot(store = getStore()) {
+  return !!(await readPreImportSnapshot(store));
 }
 
-/**
- * 执行导入。
- * @param {object} store
- * @param {object} payload 已通过 validatePayload 的备份对象
- * @param {'merge'|'replace'} mode
- * @param {{skipSnapshot?:boolean}} [opts]
- */
-export async function applyImport(store, payload, mode = 'merge', opts = {}) {
-  await validatePayload(payload);
-  const data = payload.data || {};
-  const replace = mode === 'replace';
+const allowedPref = key => PREF_KEYS.includes(key) || PREF_PREFIXES.some(prefix => key.startsWith(prefix));
+const owns = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 
-  if (!opts.skipSnapshot) await writePreImportSnapshot(store);
-
-  if (replace) {
-    for (const k of DATA_STORES) await store.clear(k);
-  }
-
-  const plan = await planImport(store, data, replace ? 'merge' : mode);
-
-  if (plan.records.rows.length) await store.putMany('records', plan.records.rows);
-  if (plan.favorites.rows.length) await store.putMany('favorites', plan.favorites.rows);
-  if (plan.notes.rows.length) await store.putMany('notes', plan.notes.rows);
-  if (plan.batches.rows.length) await store.putMany('custom_batches', plan.batches.rows);
-  if (plan.questions.rows.length) await store.putMany('custom_questions', plan.questions.rows);
-
-  // 技能库（replace 时先清空）
-  try {
-    const mod = await import('./ai-local.js');
-    await mod.importUserSkills(data.skills || [], { replace });
-  } catch (e) {
-    console.warn('[backup] 技能库导入失败', e);
-  }
-
-  // 智能体配置
-  const raw = loadAgentsRaw();
-  if (replace) {
-    const next = {};
-    for (const a of data.agents || []) if (a && a.id != null) next[a.id] = a;
-    localStorage.setItem(AGENTS_KEY, JSON.stringify(next));
-  } else {
-    for (const a of plan.agents.rows) {
-      if (a && a.id != null && !raw[a.id]) raw[a.id] = a;
+function validateRows(data, mode) {
+  if (!['replace','merge'].includes(mode)) throw new Error('未知导入方式');
+  const keys = Object.keys(data);
+  if (!keys.some(k => k in TABLES || ['skills','agents','prefs'].includes(k))) throw new Error('备份没有可导入的数据');
+  for (const name of [...Object.keys(TABLES), 'skills', 'agents']) {
+    if (owns(data,name) && !Array.isArray(data[name])) throw new Error('数据分区无效 ' + name);
+    const seen = new Set();
+    for (const row of data[name] || []) {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('损坏的数据行 ' + name);
+      const qid = row.question_id;
+      if (['records','notes','favorites'].includes(name) && (qid == null || !['number','string'].includes(typeof qid) || String(qid).trim() === '')) throw new Error('缺少题号 ' + name);
+      if (name === 'skills' && (typeof row.name !== 'string' || !row.name.trim())) throw new Error('技能缺少名称');
+      if (name === 'agents' && (!/^[\w.-]+$/.test(String(row.id)) || row.id == null || ['constructor','__proto__','prototype'].includes(String(row.id)))) throw new Error('智能体编号异常');
+      if (name.startsWith('custom') && (!Number.isSafeInteger(+row.id) || +row.id < 1)) throw new Error('自定义编号错误');
+      const key = ['notes','favorites'].includes(name) ? qid : name === 'skills' ? row.name : row.id;
+      if (key != null && seen.has(String(key))) throw new Error('备份有重复编号 ' + name);
+      if (key != null) seen.add(String(key));
     }
-    localStorage.setItem(AGENTS_KEY, JSON.stringify(raw));
   }
-
-  // 偏好设置
-  if (replace) {
-    for (const [k, v] of Object.entries(data.prefs || {})) localStorage.setItem(k, String(v));
-  } else {
-    for (const [k, v] of plan.prefs.rows) localStorage.setItem(k, String(v));
-  }
-
-  return {
-    records: plan.records.add,
-    favorites: plan.favorites.add,
-    notes: plan.notes.add + plan.notes.update,
-    customBatches: plan.batches.add,
-    customQuestions: plan.questions.add,
-    skills: plan.skills.add,
-    skipped: plan.records.skip + plan.favorites.skip + plan.notes.skip + plan.questions.skip,
-  };
+  if (owns(data, 'customBatches') !== owns(data, 'customQuestions')) throw new Error('自定义题库分区不完整');
+  const batches = new Set((data.customBatches || []).map(row => Number(row.id)));
+  if (data.customQuestions?.some(row => !batches.has(+row.batch_id))) throw new Error('自定义题缺少所属批次');
 }
 
-/** 撤销上次导入：用导入前快照整体覆盖 */
-export async function undoLastImport(store) {
-  const snap = await readPreImportSnapshot();
-  if (!snap) throw new Error('没有可撤销的导入记录');
-  await applyImport(store, snap, 'replace', { skipSnapshot: true });
+// 独立于主库的两处存储。恢复时先去掉本次新增的键以释放空间，再逐项还原。
+function restorePrefs(prefs) {
+  for (const key of Object.keys(exportPrefs())) if (!owns(prefs,key)) localStorage.removeItem(key);
+  for (const [key,value] of Object.entries(prefs)) if (allowedPref(key) && localStorage.getItem(key) !== String(value)) localStorage.setItem(key, String(value));
+}
+
+function restoreAgents(value) {
+  if (value == null) localStorage.removeItem(AGENTS_KEY);
+  else if (value !== localStorage.getItem(AGENTS_KEY)) localStorage.setItem(AGENTS_KEY,value);
+}
+
+async function applyExternal(plan, data, replace, opts) {
+  if (owns(data,'skills') && typeof indexedDB !== 'undefined') {
+    const mod = await import('./ai-local.js');
+    await mod.importUserSkills(plan.skills.rows, { replace });
+  }
+  if (opts.undo && opts.rawAgents !== undefined) restoreAgents(opts.rawAgents);
+  else if (owns(data, 'agents')) {
+    const old = loadAgentsRaw();
+    const next = Object.assign(Object.create(null), replace ? {} : old);
+    if (!replace && opts.allowKeys) {
+      for (const agent of data.agents) {
+        const prev = old[agent.id];
+        if (prev && !prev.api_key && agent.api_key && prev.base_url === agent.base_url) {
+          next[agent.id] = { ...prev, api_key: agent.api_key };
+        }
+      }
+    }
+    for (const agent of plan.agents.rows) {
+      const { _has_key, ...value } = agent;
+      const prev = old[agent.id];
+      if (!opts.allowKeys) value.api_key = '';
+      if (!value.api_key && prev?.api_key && !opts.undo) {
+        // 脱敏包不能把本机凭据交给一个不同的接口。
+        if (prev.base_url !== value.base_url) { next[agent.id] = prev; continue; }
+        value.api_key = prev.api_key;
+      }
+      next[agent.id] = value;
+    }
+    if (!opts.allowKeys) for (const [id, value] of Object.entries(old)) {
+      if (value?.api_key && !owns(next,id)) next[id] = value;
+    }
+    restoreAgents(JSON.stringify(next));
+  }
+  if (data.prefs) {
+    const prefs = Object.fromEntries(plan.prefs.rows.filter(([k]) => allowedPref(k)));
+    if (replace && opts.completePrefs) restorePrefs(prefs);
+    else for (const [k,v] of Object.entries(prefs)) localStorage.setItem(k, String(v));
+  }
+}
+
+async function rollbackExternal(store, entry) {
+  const { snapshot } = entry;
+  await validatePayload(snapshot);
+  const originalConfig = entry.agents ? await readLocalConfig(store, snapshot.rawAgents) : null;
+  if (entry.prefs || entry.agents) {
+    if (entry.agents) restoreAgents(null);
+    if (entry.prefs) restorePrefs(snapshot.data.prefs);
+    if (entry.agents) restoreAgents(originalConfig);
+  }
+  if (entry.skills && typeof indexedDB !== 'undefined') {
+    await (await import('./ai-local.js')).importUserSkills(snapshot.data.skills, { replace: true });
+  }
+}
+
+// Web Locks 只保护跨页面的导入和启动恢复，普通作答并发由 revision 检测。
+let busy = false;
+async function withImportLock(task) {
+  if (busy) throw new Error('正在导入，请稍候');
+  busy = true;
+  try {
+    if (globalThis.navigator?.locks?.request) return await navigator.locks.request('shangan-backup', task);
+    return await task();
+  } finally { busy = false; }
+}
+
+async function rollbackPending(store) {
+  const pending = await store.journalRead?.('pending');
+  if (!pending) return false;
+  await rollbackExternal(store, pending);
+  await store.cancelImport(pending.token);
   return true;
 }
 
-// ---------- 文件读写 ----------
+export function recoverInterruptedImport(store) {
+  return withImportLock(() => rollbackPending(store));
+}
 
-/** 导出并分享/下载；返回 {filename, bytes, counts} */
+// 不支持事务的内存适配器也要能在故障注入后恢复原行。正式 WebView 始终走 commitImport。
+async function applyMemoryTables(store, tables, replace, previous) {
+  try {
+    for (const [kind,rows] of Object.entries(tables)) {
+      if (replace) await store.clear(kind);
+      if (rows.length) await store.putMany(kind,rows);
+    }
+  } catch (error) {
+    for (const [section,[kind]] of Object.entries(TABLES)) {
+      if (!owns(tables,kind)) continue;
+      await store.clear(kind);
+      for (const row of previous[section] || []) await store.put(kind,row);
+    }
+    throw error;
+  }
+}
+
+async function applyLocked(store, payload, mode, opts) {
+  await validatePayload(payload);
+  // 旧版勾选部分导出时会用 [] 代替未勾选的分区，不能据此清空本机对应表。
+  const data = { ...payload.data };
+  const replace = mode === 'replace';
+  if (replace && Number(payload.formatVersion) === 1 && !opts.undo) {
+    for (const [key, value] of Object.entries(data)) {
+      if (Array.isArray(value) && !value.length && !['customQuestions','customBatches'].includes(key)) delete data[key];
+    }
+    if (!data.customBatches?.length && !data.customQuestions?.length) { delete data.customBatches; delete data.customQuestions; }
+  }
+  if (!opts.undo) validateRows(data, mode);
+  await rollbackPending(store);
+  const revision = await store.journalRead?.('revision');
+  const current = await collectData(store, { includeImages: true, includeKeys: false });
+  if (replace && !opts.undo && owns(data,'customQuestions') && ['records','notes','favorites','essays'].some(key =>
+    !owns(data,key) && current[key].some(row => /^custom-/.test(row.question_id)))) {
+    throw new Error('本机有依赖现有自定义题的记录，请选择合并或使用完整备份');
+  }
+  const plan = buildPlan(current, data, mode);
+  const tables = {};
+  for (const [section,[kind,key]] of Object.entries(TABLES)) {
+    if (owns(data,section)) tables[kind] = plan[key].rows;
+  }
+  const snapshot = await buildPayloadFromData(current);
+  const rawAgents = localStorage.getItem(AGENTS_KEY);
+  snapshot.rawAgents = await protectLocalConfig(store, rawAgents);
+  const entry = {
+    snapshot, revision, token: crypto.randomUUID?.() || stamp() + Math.random(),
+    skills: owns(data,'skills'), prefs: owns(data,'prefs'), agents: owns(data,'agents'),
+  };
+  if (store.commitImport) await store.prepareImport(entry);
+  try {
+    if (store.commitImport) {
+      const saved = await store.journalRead('pending');
+      if (saved?.token !== entry.token || saved.snapshot.checksum !== snapshot.checksum) throw new Error('恢复点校验失败');
+      await validatePayload(saved.snapshot);
+      if (await readLocalConfig(store, saved.snapshot.rawAgents) !== rawAgents) throw new Error('恢复点配置校验失败');
+    }
+    await applyExternal(plan,data,replace,{ ...opts, completePrefs: payload.formatVersion >= 2 });
+    if (store.commitImport) await store.commitImport(entry.token, tables, replace, opts.undo);
+    else {
+      await applyMemoryTables(store,tables,replace,current);
+      memorySnapshots.set(store,opts.undo ? null : snapshot);
+    }
+  } catch (error) {
+    try {
+      await rollbackExternal(store, entry);
+      if (store.commitImport) await store.cancelImport(entry.token);
+    } catch (recovery) {
+      throw new Error('未提交导入，恢复点已保留，请重新打开应用重试。' + recovery.message);
+    }
+    throw error;
+  }
+  return {
+    records: plan.records.add, essays: plan.essays.add, favorites: plan.favorites.add,
+    notes: plan.notes.add + plan.notes.update, customBatches: plan.batches.add,
+    customQuestions: plan.questions.add, skills: plan.skills.add,
+    skipped: Object.values(plan).reduce((sum, item) => sum + item.skip, 0),
+  };
+}
+
+export function applyImport(store, payload, mode = 'merge', opts = {}) {
+  return withImportLock(() => applyLocked(store, payload, mode, { allowKeys: opts.allowKeys === true }));
+}
+
+export function undoLastImport(store) {
+  return withImportLock(async () => {
+    await rollbackPending(store);
+    const snap = await readPreImportSnapshot(store);
+    if (!snap) throw new Error('没有可撤销的导入记录');
+    await applyLocked(store, snap, 'replace', { undo:true, allowKeys:true, rawAgents:await readLocalConfig(store, snap.rawAgents) });
+    return true;
+  });
+}
+
+/** 由用户显式输入密码，不回显、不写入存储。 */
+export function requestBackupPassword(creating) {
+  return new Promise((resolve, reject) => {
+    const layer = document.createElement('div');
+    layer.setAttribute('role','dialog');
+    layer.setAttribute('aria-modal','true');
+    layer.style.cssText = 'position:fixed;inset:0;z-index:2147483646;background:#0008;display:grid;place-items:center;padding:22px';
+    const form = document.createElement('form');
+    form.style.cssText = 'background:var(--card,#fff);color:var(--text,#20242c);padding:20px;border-radius:18px;width:min(360px,100%);box-sizing:border-box';
+    const heading = document.createElement('strong');
+    heading.textContent = creating ? '为备份文件设置密码' : '请输入备份密码';
+    const hint = document.createElement('p');
+    hint.textContent = creating ? '至少 10 个字符。请单独保存密码，忘记密码将无法导入此文件。' : '解密成功后可先预览，不会直接覆盖本机数据。';
+    form.append(heading, hint);
+    const input = (label) => {
+      const node = document.createElement('input');
+      node.type = 'password'; node.placeholder = label; node.required = true;
+      node.setAttribute('aria-label',label);
+      node.autocomplete = creating ? 'new-password' : 'current-password';
+      node.style.cssText = 'display:block;font-size:16px;width:100%;padding:12px 8px;margin-bottom:10px;box-sizing:border-box;border:1px solid #aaa;border-radius:8px';
+      form.appendChild(node); return node;
+    };
+    const pass = input('备份密码');
+    const again = creating ? input('再输入一次') : null;
+    const send = document.createElement('button');
+    send.type = 'submit'; send.className = 'btn btn-primary'; send.textContent = creating ? '加密导出' : '解密预览';
+    const cancel = document.createElement('button');
+    cancel.type = 'button'; cancel.className = 'btn btn-ghost'; cancel.textContent = '取消';
+    const dismiss = () => { pass.value = ''; if (again) again.value = ''; layer.remove(); };
+    cancel.onclick = () => { dismiss(); reject(new Error('已取消')); };
+    layer.onkeydown = (event) => { if (event.key === 'Escape') cancel.click(); };
+    form.onsubmit = (event) => {
+      event.preventDefault();
+      if (pass.value.length < 10) { hint.textContent = '备份密码至少需要 10 个字符'; return; }
+      if (again && pass.value !== again.value) { hint.textContent = '两次密码不一致，请重新输入'; return; }
+      const value = pass.value;
+      dismiss(); resolve(value);
+    };
+    form.append(send,cancel); layer.appendChild(form); document.body.appendChild(layer); pass.focus();
+  });
+}
+
+// 未选的分区不出现在 data 中，明确导出空分区时才写 []。
+export async function selectedPayload(store, opts = {}) {
+  const includeKeys = opts.includeKeys === true;
+  const data = await collectData(store, { ...opts, includeKeys });
+  if (opts.includeRecords === false) {
+    for (const key of ['records','essays','favorites','notes','prefs']) delete data[key];
+  }
+  if (opts.includeCustom === false) {
+    delete data.customBatches; delete data.customQuestions;
+    if (['records','essays','favorites','notes'].some(section => data[section]?.some(row => /^custom-/.test(row.question_id)))
+       || Object.values(data.prefs || {}).some(value => /"custom-\d+"/.test(String(value)))) {
+      throw new Error('所选记录关联了自定义题，请同时勾选自定义题库，避免导入后题号错位');
+    }
+  }
+  if (opts.includeSkills === false) delete data.skills;
+  if (opts.includeKeys !== true && opts.includeConfig === false) delete data.agents;
+  return buildPayloadFromData(data, { ...opts, includeKeys });
+}
+
+/** 导出并分享/下载。只有加密文件允许携带密钥。 */
 export async function exportBackup(store, opts = {}) {
-  const payload = await buildPayload(store, opts);
-  const text = JSON.stringify(payload);
-  let bytes = new TextEncoder().encode(text);
-  let filename = `kaogong-backup-${stamp()}.json`;
+  const password = opts.includeKeys ? (opts.password || await requestBackupPassword(true)) : null;
+  const payload = await selectedPayload(store, opts);
+  const protectedFile = opts.includeKeys ? await encryptBackup(payload,password) : payload;
+  let bytes = new TextEncoder().encode(JSON.stringify(protectedFile));
+  let filename = 'kaogong-backup-' + stamp() + '-' + Date.now() + (opts.includeKeys ? '.encrypted' : '') + '.json';
   if (bytes.length > 8 * 1024 * 1024) {
     const gz = await gzipBytes(bytes);
     if (gz) { bytes = gz; filename += '.gz'; }
@@ -559,7 +586,7 @@ export async function exportBackup(store, opts = {}) {
 }
 
 /** 读取用户选择的备份文件（支持 .json 与 .json.gz） */
-export async function readBackupFile(file) {
+export async function readBackupFile(file, password = () => requestBackupPassword(false)) {
   if (!file) throw new Error('未选择文件');
   let bytes = new Uint8Array(await file.arrayBuffer());
   if (bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) bytes = await gunzipBytes(bytes);
@@ -569,8 +596,14 @@ export async function readBackupFile(file) {
   } catch {
     throw new Error('文件不是有效的 JSON（可能已损坏）');
   }
+  payload = await decryptBackup(payload, password);
   await validatePayload(payload);
   return payload;
+}
+
+export function confirmKeys(payload) {
+  return !!payload.data.agents?.some(agent => agent?.api_key) &&
+    confirm('文件包含 AI 密钥。仅在确认文件来自本人时迁移密钥。取消后仍会导入其他已选数据。');
 }
 
 export function pickBackupFile() {
@@ -593,14 +626,7 @@ export function pickBackupFile() {
 
 // ---------- 自动备份 ----------
 
-async function dataSignature(store) {
-  const records = await store.getAll('records');
-  const notes = await store.getAll('notes');
-  const batches = await store.getAll('custom_batches');
-  const lastRec = records.reduce((m, r) => Math.max(m, Number(r.created_at) || 0), 0);
-  const lastNote = notes.reduce((m, n) => Math.max(m, noteTime(n)), 0);
-  return [records.length, lastRec, notes.length, lastNote, batches.length].join('|');
-}
+const inFlight = new WeakMap();
 
 export function autoBackupEnabled() {
   return localStorage.getItem(AUTO_ENABLED_KEY) !== '0';
@@ -633,33 +659,41 @@ async function pruneAutoBackups(FS) {
  * 应用私有目录可扛误删/崩溃/覆盖安装，但卸载会被系统清除 —— 所以仍需定期手动导出。
  */
 export async function maybeAutoBackup(store, opts = {}) {
-  if (!store) return null;
+  if (!store || !capPlugin('Filesystem') || busy) return null;
+  if (inFlight.has(store)) return inFlight.get(store);
+  const work = runAutoBackup(store,opts);
+  inFlight.set(store,work);
+  try { return await work; } finally { inFlight.delete(store); }
+}
+
+async function runAutoBackup(store, opts) {
   const force = !!opts.force;
   if (!force && !autoBackupEnabled()) return null;
   const last = lastAutoBackupTime();
   if (!force && last && Date.now() - last < AUTO_INTERVAL_MS) return null;
 
-  const sig = await dataSignature(store);
+  const revision = await store.journalRead?.('revision');
+  const payload = await buildPayload(store, { includeImages:true, includeKeys:false });
+  const sig = payload.checksum;
   if (!force && sig === localStorage.getItem(AUTO_SIG_KEY)) return null;
-
-  // 没有任何用户数据时不生成备份（避免新装/清空后产生一堆空备份）
-  const [recCount, , noteCount, , batchCount] = sig.split('|').map(Number);
-  if (!recCount && !noteCount && !batchCount) return null;
-
-  const payload = await buildPayload(store, { includeImages: true, includeKeys: false });
+  if (!Object.values(payload.counts).some(Number) && !Object.keys(payload.data.prefs).length) return null;
+  if (busy || revision !== await store.journalRead?.('revision')) return null;
   const text = JSON.stringify(payload);
   const bytes = new TextEncoder().encode(text);
   let data = text;
-  let name = `${AUTO_DIR}/auto-${stamp()}.json`;
+  const stem = AUTO_DIR + '/auto-' + stamp() + '-' + Date.now();
+  let name = stem + '.json';
   if (bytes.length > 6 * 1024 * 1024) {
     const gz = await gzipBytes(bytes);
-    if (gz) { data = bytesToBase64(gz); name = `${AUTO_DIR}/auto-${stamp()}.json.gz`; }
+    if (gz) { data = bytesToBase64(gz); name = stem + '.json.gz'; }
   }
 
   const FS = capPlugin('Filesystem');
   if (!FS) return null; // 浏览器模式不写自动备份（无法静默落盘）
   await FS.mkdir({ path: AUTO_DIR, directory: 'DATA', recursive: true }).catch(() => {});
   await FS.writeFile({ path: name, data, directory: 'DATA', ...(name.endsWith('.gz') ? {} : { encoding: 'utf8' }) });
+  const readBack = await readAutoBackup(name.slice(AUTO_DIR.length + 1));
+  if (readBack.checksum !== sig) throw new Error('回读备份与原数据不一致');
   await pruneAutoBackups(FS);
   localStorage.setItem(AUTO_LAST_KEY, String(Date.now()));
   localStorage.setItem(AUTO_SIG_KEY, sig);
@@ -680,6 +714,7 @@ export async function listAutoBackups() {
 }
 
 export async function readAutoBackup(name) {
+  if (!/^auto-[\d-]+\.json(\.gz)?$/.test(name)) throw new Error('备份文件名无效');
   const FS = capPlugin('Filesystem');
   if (!FS) throw new Error('当前环境不支持读取自动备份');
   const isGz = name.endsWith('.gz');
@@ -776,7 +811,7 @@ export async function renderBackupPage(ctx) {
         <label style="display:flex;align-items:center;gap:10px;padding:10px 0"><input type="checkbox" id="bk-opt-records" checked> 做题记录、错题、收藏、笔记</label>
         <label style="display:flex;align-items:center;gap:10px;padding:10px 0"><input type="checkbox" id="bk-opt-custom" checked> 自定义题库（含题目图片）</label>
         <label style="display:flex;align-items:center;gap:10px;padding:10px 0"><input type="checkbox" id="bk-opt-skills" checked> 技能库</label>
-        <label style="display:flex;align-items:center;gap:10px;padding:10px 0"><input type="checkbox" id="bk-opt-keys"> 包含 AI API Key（明文，分享前请谨慎）</label>
+        <label style="display:flex;align-items:center;gap:10px;padding:10px 0"><input type="checkbox" id="bk-opt-keys"> 包含 AI API Key（需要设置文件密码）</label>
         <div class="li-tip" style="margin:6px 0 12px">${ico('alert', 13)} 备份文件可能包含你的作答与笔记，请只发给自己</div>
         <button class="btn btn-primary btn-block" id="bk-export-go">${ico('save', 15)} 生成并分享</button>
       </div>`;
@@ -793,40 +828,8 @@ export async function renderBackupPage(ctx) {
       btn.disabled = true;
       btn.textContent = '正在生成…';
       try {
-        const full = await collectData(store, { includeImages: true, includeKeys: false });
-        const picked = {
-          records: includeRecords ? full.records : [],
-          favorites: includeRecords ? full.favorites : [],
-          notes: includeRecords ? full.notes : [],
-          customBatches: includeCustom ? full.customBatches : [],
-          customQuestions: includeCustom ? full.customQuestions : [],
-          skills: includeSkills ? full.skills : [],
-          agents: includeKeys ? exportAgents(true) : full.agents,
-          prefs: includeRecords ? full.prefs : {},
-        };
-        const payload = await buildPayloadFromData(picked, { includeImages: includeCustom, includeKeys });
-        const text = JSON.stringify(payload);
-        let bytes = new TextEncoder().encode(text);
-        let filename = `kaogong-backup-${stamp()}.json`;
-        if (bytes.length > 8 * 1024 * 1024) {
-          const gz = await gzipBytes(bytes);
-          if (gz) { bytes = gz; filename += '.gz'; }
-        }
-        const FS = capPlugin('Filesystem');
-        const Share = capPlugin('Share');
-        if (FS) {
-          const path = `exports/${filename}`;
-          await FS.mkdir({ path: 'exports', directory: 'CACHE', recursive: true }).catch(() => {});
-          await FS.writeFile({ path, data: bytesToBase64(bytes), directory: 'CACHE' });
-          const uriRes = await FS.getUri({ path, directory: 'CACHE' });
-          if (Share && uriRes && uriRes.uri) {
-            await Share.share({ title: '考公刷题备份', files: [uriRes.uri], dialogTitle: '保存或分享备份文件' });
-          }
-          toast(`已生成 ${filename}（${(bytes.length / 1048576).toFixed(1)} MB）`);
-        } else {
-          downloadBytes(bytes, filename);
-          toast('备份已开始下载');
-        }
+        const result = await exportBackup(store,{includeKeys,includeRecords,includeCustom,includeSkills});
+        toast(result.downloaded ? '备份已开始下载' : '已生成 ' + result.filename);
         overlay.remove();
       } catch (e) {
         toast('导出失败：' + e.message);
@@ -862,11 +865,11 @@ export async function renderBackupPage(ctx) {
     overlay.onclick = (e) => { if (e.target === overlay) overlay.remove(); };
 
     const run = async (btn, mode2) => {
-      if (mode2 === 'replace' && !confirm('覆盖导入会清空本地现有记录/收藏/笔记/自定义题库，确定继续？')) return;
+      if (mode2 === 'replace' && !confirm('将用文件中包含的分区替换本机对应数据，确定继续？')) return;
       btn.disabled = true;
       btn.textContent = '正在导入…';
       try {
-        const r = await applyImport(store, payload, mode2);
+        const r = await applyImport(store, payload, mode2, { allowKeys:confirmKeys(payload) });
         overlay.remove();
         toast(`导入完成：记录 ${r.records} / 收藏 ${r.favorites} / 笔记 ${r.notes} / 自定义题 ${r.customQuestions}`);
         setTimeout(() => location.reload(), 1200);

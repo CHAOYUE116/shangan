@@ -1,45 +1,20 @@
 // test-organize.mjs — 错题本/收藏/笔记 来源归档与一键整理（2026-08-22）
 // 覆盖（Web server.mjs 与 App local-handler.js 双端同构）：
 //   1. 写入即归档：内置题按科目归大模块（行测/职测/申论/综应）+ 章节树大模块作为子模块；custom 题归「自定义题库」
-//   2. 列表按 group/sub 过滤；分组总览 groups 固定 5 大模块
+//   2. 列表按 group/sub 过滤；分组总览 groups 固定五科及自定义题库
 //   3. 一键整理 organize：历史未分类（group_key 为空）自动归类，幂等可重复
 // 运行：node --test test-organize.mjs
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import net from 'node:net';
+import {startTestServer} from './tools/tests/with-server.mjs';
 import { DatabaseSync } from 'node:sqlite';
 
-const PORT = 4900 + Math.floor(Math.random() * 200);
-let server, base;
-const createdBatches = [];
-const cleanedRecords = [];
-
+let service, base;
 before(async () => {
-  await new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(PORT, () => { srv.close(resolve); });
-    srv.on('error', reject);
-  });
-  server = spawn(process.execPath, ['server.mjs', String(PORT)], { stdio: 'ignore' });
-  const deadline = Date.now() + 20000;
-  while (Date.now() < deadline) {
-    try { const r = await fetch(`http://localhost:${PORT}/`); if (r.ok) break; } catch {}
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  base = `http://localhost:${PORT}`;
+  service=await startTestServer();
+  base=service.base;
 });
-
-after(async () => {
-  // 清理测试产生的数据：错题记录软删（archived）+ 自定义批次级联删题，避免污染真用户库
-  for (const qid of cleanedRecords) {
-    try { await fetch(`${base}/api/records/wrong`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ questionId: qid }) }); } catch {}
-  }
-  for (const id of createdBatches) {
-    try { await fetch(`${base}/api/custom/batch?id=${id}`, { method: 'DELETE' }); } catch {}
-  }
-  server?.kill();
-});
+after(async () => { await service?.close(); });
 
 const post = (path, body) => fetch(base + path, {
   method: 'POST',
@@ -55,15 +30,14 @@ test('server：写入即归档 + group/sub 过滤 + 总览 + 一键整理', asyn
   const q = qs[0];
   const rec = await post('/api/records', { questionId: q.id, subject: '公务员·行测', chapter: q.chapter || '', type: q.type, selected: [], correct: false, costMs: 1000, paperId: q.paperId });
   assert.equal(rec.ok, true);
-  cleanedRecords.push(q.id);
   // 列表按 group 过滤命中（该题来自行测并映射到章节树大模块）
   const w = await fetch(`${base}/api/records/wrong?group=${encodeURIComponent('公务员·行测')}&limit=50`).then((r) => r.json());
   const hit = (w.list || []).find((x) => String(x.questionId) === String(q.id));
   assert.ok(hit, `行测组应含新错题: ${JSON.stringify(w.list && w.list.slice(0, 2))}`);
-  // 总览：固定 5 大模块在前 + 子模块非空（真实库可能有历史未分类记录 → 第 6 组 key=''）
+  // 总览：固定五科及自定义题库在前 + 子模块非空（真实库可能有历史未分类记录 → 第 7 组 key=''）
   const g = await fetch(`${base}/api/records/wrong/groups`).then((r) => r.json());
-  assert.deepEqual(g.slice(0, 5).map((x) => x.key), ['公务员·行测', '事业编·职测', '公务员·申论', '事业编·综应', 'custom'], 'groups 固定 5 组顺序');
-  if (g.length > 5) assert.equal(g[5].key, '', '第 6 组应为未分类');
+  assert.deepEqual(g.slice(0, 6).map((x) => x.key), ['公务员·行测', '事业编·职测', '公务员·申论', '事业编·综应', '事业编·公基', 'custom'], '五科和自定义题库分组顺序');
+  if (g.length > 6) assert.equal(g[6].key, '', '第 7 组应为未分类');
   const xc = g.find((x) => x.key === '公务员·行测');
   assert.ok(xc && xc.count >= 1 && xc.subs.length > 0 && xc.subs[0].key !== '', `行测组应有子模块: ${JSON.stringify(xc)}`);
   // 一键整理：幂等可重复，返回分组明细
@@ -78,14 +52,12 @@ test('server：写入即归档 + group/sub 过滤 + 总览 + 一键整理', asyn
 test('server：自定义题归「自定义题库」（不分子模块）', async () => {
   const b = await post('/api/custom/import', { name: '归档测试批次-' + Date.now(), subject: '自定义', questions: [{ prompt: '归档测试题', material: '', options: ['A. x', 'B. y'], answer: 'A', answer_index: 0, analysis: '' }] });
   assert.ok(b.id, `导入失败: ${JSON.stringify(b)}`);
-  createdBatches.push(Number(b.id));
   // 题目 id 才是 custom-N 的 N（批次 id 与题 id 不一定相同）
   const qs = await fetch(`${base}/api/custom/questions?batch_id=${b.id}`).then((r) => r.json());
   const qid = qs.questions[0].id;
   // 判错提交记录 → 自动归档 custom 组
   const ck = await post('/api/custom/check', { questionId: `custom-${qid}`, batchId: b.id, selected: [1], chapter: b.name });
   assert.equal(ck.ok, false);
-  cleanedRecords.push(`custom-${qid}`);
   const w = await fetch(`${base}/api/records/wrong?group=custom`).then((r) => r.json());
   const hit = (w.list || []).find((x) => String(x.questionId) === `custom-${qid}`);
   assert.ok(hit, `自定义组应含该题: ${JSON.stringify(w.list && w.list.slice(0, 2))}`);
@@ -138,7 +110,7 @@ test('本地 handler：归档 / 过滤 / 总览 / 一键整理同构', async () 
   assert.ok(w.list.some((x) => String(x.questionId) === String(rq.questionId)), '本地行测组应含新错题');
   // 总览结构
   const g = await handler('/api/records/wrong/groups', { method: 'GET' });
-  assert.deepEqual(g.map((x) => x.key), ['公务员·行测', '事业编·职测', '公务员·申论', '事业编·综应', 'custom']);
+  assert.deepEqual(g.map((x) => x.key), ['公务员·行测', '事业编·职测', '公务员·申论', '事业编·综应', '事业编·公基', 'custom']);
   // 历史未分类 → 一键整理自动归类
   for (const r of mem.records) { r.group_key = ''; r.sub_key = ''; }
   const org = await handler('/api/organize', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target: 'wrong' }) });

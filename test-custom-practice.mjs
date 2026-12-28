@@ -5,46 +5,46 @@
 // 运行：node --test test-custom-practice.mjs（自动起 server 于随机端口，测完关闭）
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import net from 'node:net';
+import {startTestServer} from './tools/tests/with-server.mjs';
 import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import {normalizeRequest,paperMatches} from './public/lib/selection.js';
 import { createLocalApi } from './lib/local-queries.mjs';
 
-const PORT = 4200 + Math.floor(Math.random() * 200);
-let server, base;
-
+let service, base;
 before(async () => {
-  await new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(PORT, () => { srv.close(resolve); });
-    srv.on('error', reject);
-  });
-  server = spawn(process.execPath, ['server.mjs', String(PORT)], { stdio: 'ignore' });
-  await new Promise((r) => setTimeout(r, 1500));
-  base = `http://localhost:${PORT}`;
+  service=await startTestServer();
+  base=service.base;
 });
-
-after(() => { server?.kill(); });
+after(async () => { await service?.close(); });
 
 const enc = encodeURIComponent;
 const XC = enc('公务员·行测'), ZC = enc('事业编·职测'), SL = enc('公务员·申论');
 
 // 题库直查（年份/难度反查 + 材料组预检）
 const db = new DatabaseSync('tiku.db', { readOnly: true });
-const pdb = new DatabaseSync('practice.db', { readOnly: true });
-const yearsOf = (qid) => db.prepare(
-  'SELECT substr(p.name,1,4) y FROM questions q JOIN papers p ON p.id = q.paperId WHERE q.questionId = ?'
-).all(qid).map((r) => r.y);
-const yearNum = (y) => (/^\d{4}$/.test(y) ? Number(y) : -1);
-// 断言：每个返回题都存在年份 >= min 的试卷（联考共享题可能挂旧卷，取"存在性"）
-const assertAllYearsGE = (qs, min, label) => {
-  for (const q of qs) {
-    const ys = yearsOf(q.id).map(yearNum).filter((n) => n > 0);
-    assert.ok(ys.some((n) => n >= min), `${label}: 题 ${q.id} 无 >=${min} 的试卷（年份 ${ys.join(',')}）`);
+const pdb = new DatabaseSync('tiku-index.db', { readOnly: true });
+const now=new Date().getFullYear();
+const snapshot=JSON.parse(fs.readFileSync('tools/tests/bank-snapshot.json'));
+after(()=>{ db.close();pdb.close(); });
+
+// 按本次选中的题号和卷号核对年份。联考试卷可以复用题号，卷名也可能以省名开头。
+function yearOf(source,q) {
+  const row=source.prepare('SELECT p.name,p.subjectName FROM questions q JOIN papers p ON p.id=q.paperId WHERE q.questionId=? AND q.paperId+0=?').get(q.id,q.paperId);
+  assert.ok(row,'本库缺少题号与卷号 '+q.id+'/'+q.paperId);
+  assert.equal(row.subjectName,'公务员·行测');
+  return Number(row.name.match(/20\d{2}/)?.[0]||0);
+}
+function assertAllYearsGE(qs,min,label,source=db) {
+  assert(qs.length,label+' 不应为空');
+  for(const q of qs) {
+    const y=yearOf(source,q);
+    assert(y>=min && y<=now,label+' 题 '+q.id+' 卷 '+q.paperId+' 年份 '+y);
   }
-};
+}
 // 断言：每个返回题难度都在 [lo, hi] 区间
 const assertAllDiffs = (qs, lo, hi, label) => {
+  assert(qs.length,label+' 不应为空');
   for (const q of qs) {
     assert.ok(q.difficulty != null && q.difficulty >= lo && q.difficulty <= hi,
       `${label}: 题 ${q.id} 难度 ${q.difficulty} 不在 [${lo},${hi}]`);
@@ -60,37 +60,34 @@ async function getQ(path) {
 }
 
 // ==================== 年份过滤 ====================
-test('year 缺省（近十年）：返回题全部存在 2017+ 试卷', async () => {
+test('year 缺省（近十年）：返回题卷年均在近十年', async () => {
   const qs = await getQ(`/api/practice?subject=${XC}&n=50&custom=1`);
   assert.equal(qs.length, 50);
-  assertAllYearsGE(qs, 2017, '缺省近十年');
+  assertAllYearsGE(qs, now-9, '缺省近十年');
 });
 
-test('year=3：返回题全部存在 2024+ 试卷', async () => {
+test('year=3：返回题卷年均在近三年', async () => {
   const qs = await getQ(`/api/practice?subject=${XC}&n=50&year=3&custom=1`);
   assert.equal(qs.length, 50);
-  assertAllYearsGE(qs, 2024, 'year=3');
+  assertAllYearsGE(qs, now-2, 'year=3');
 });
 
-test('year=5：返回题全部存在 2022+ 试卷', async () => {
+test('year=5：返回题卷年均在近五年', async () => {
   const qs = await getQ(`/api/practice?subject=${XC}&n=50&year=5&custom=1`);
   assert.equal(qs.length, 50);
-  assertAllYearsGE(qs, 2022, 'year=5');
+  assertAllYearsGE(qs, now-4, 'year=5');
 });
 
-test('year=all：能抽到 2016 前旧题（3 次采样至少一次）', async () => {
-  let sawOld = false;
-  for (let i = 0; i < 3 && !sawOld; i++) {
-    const qs = await getQ(`/api/practice?subject=${XC}&n=50&year=all&custom=1`);
-    sawOld = qs.some((q) => yearsOf(q.id).map(yearNum).some((n) => n > 0 && n < 2017));
-  }
-  assert.ok(sawOld, 'year=all 三次采样均未出现 2016 前旧题');
+test('year=all：核对本次返回的每一个题号与卷号，旧题由固定样本单测',async()=>{
+  const qs=await getQ(`/api/practice?subject=${XC}&n=50&year=all&custom=1`);
+  assert.equal(qs.length,50);
+  for(const q of qs) yearOf(db,q);
 });
 
 test('year 参数非法值（abc/0）回退近十年', async () => {
   for (const y of ['abc', '0', '2']) {
     const qs = await getQ(`/api/practice?subject=${XC}&n=30&year=${y}&custom=1`);
-    assertAllYearsGE(qs, 2017, `year=${y} 回退近十年`);
+    assertAllYearsGE(qs, now-9, `year=${y} 回退近十年`);
   }
 });
 
@@ -165,70 +162,70 @@ test('职测 custom 抽题正常（难度 easy 全 1-3）', async () => {
   assertAllDiffs(qs, 1, 3, '职测 easy');
 });
 
-// ==================== 统计口径（近十年） ====================
-// 注：题库有增补时需同步这几个数字（2026-11-08 导入粉笔职测 370 题：60 套/3860 → 64 套/4230）
-test('subjects 统计：行测 457 套/24457 题、职测 64 套/4230 题', async () => {
-  const res = await fetch(base + '/api/subjects');
-  const subs = await res.json();
-  const xc = subs.find((s) => s.subjectName === '公务员·行测');
-  const zc = subs.find((s) => s.subjectName === '事业编·职测');
-  assert.equal(xc.papers, 457, `行测套数 ${xc.papers}`);
-  assert.equal(xc.questions, 24457, `行测题数 ${xc.questions}`);
-  assert.equal(zc.papers, 64, `职测套数 ${zc.papers}`);
-  assert.equal(zc.questions, 4230, `职测题数 ${zc.questions}`);
+// 独立 SQL 核对本库题号数，分开核对原始库和离线库各自的版本快照。
+function checkSubjects(source,subjects,expected) {
+  const actual=Object.fromEntries(subjects.map(({subjectName,done,...counts})=>[subjectName,counts]));
+  assert.deepEqual(actual,expected,'题库有变更时先核实版本与独立计数，再更新 bank-snapshot.json');
+  const counts=source.prepare('SELECT p.subjectName, COUNT(DISTINCT q.questionId) n FROM questions q JOIN papers p ON p.id=q.paperId GROUP BY p.subjectName').all();
+  for(const r of counts) {
+    const s=actual[r.subjectName];
+    assert.equal(s.unique,r.n);
+    assert(s.questions>0 && s.questions<=s.unblocked && s.unblocked<=s.unique);
+  }
+}
+test('服务端科目、完整套卷与散题集合按版本核对',async()=>{
+  const subjects=await (await fetch(base+'/api/subjects')).json();
+  checkSubjects(db,subjects,snapshot.server);
 });
-
-test('chapters 目录树总题量：行测 24457、职测 3860（跨卷去重，2026-08-17 修复）', async () => {
-  // TODO(2026-11-08)：新增的职测卷（64 套/4230 题）尚未挂到 FENBI_TREE 知识树节点，
-  //                    目录树仍按旧口径统计 3860。修好 nodeChapters 映射后再更新此值。
-  for (const [subject, expect] of [['公务员·行测', 24457], ['事业编·职测', 3860]]) {
-    const res = await fetch(base + `/api/chapters?subject=${enc(subject)}`);
-    const chs = await res.json();
-    const total = chs.reduce((s, g) => s + (g.total || 0), 0);
-    assert.equal(total, expect, `${subject} 目录树 ${total}`);
+test('服务端五科章节树完整覆盖可练题号',async()=>{
+  for(const [subject,counts] of Object.entries(snapshot.server)) {
+    const res=await fetch(base+'/api/chapters?subject='+enc(subject));
+    assert.equal(res.status,200);
+    const groups=await res.json();
+    assert.equal(groups.reduce((sum,g)=>sum+g.total,0),counts.questions,subject);
+    assert(groups.every(g=>g.subs.reduce((a,b)=>a+b.total,0)===g.total));
   }
 });
-
-test('无年份试卷存在且被年份条件排除（SQL 级）', () => {
-  const noYear = db.prepare(`SELECT COUNT(DISTINCT q.questionId) n FROM questions q JOIN papers p ON p.id = q.paperId
-    WHERE p.subjectName = '公务员·行测' AND NOT GLOB('[0-9][0-9][0-9][0-9]*', substr(p.name,1,4))`).get().n;
-  const withYear = db.prepare(`SELECT COUNT(DISTINCT q.questionId) n FROM questions q JOIN papers p ON p.id = q.paperId
-    WHERE p.subjectName = '公务员·行测' AND substr(p.name,1,4) BETWEEN '2017' AND '2026'`).get().n;
-  assert.ok(noYear > 0, `应存在无年份试卷题（实际 ${noYear}）`);
-  assert.ok(withYear > 0 && withYear < noYear + withYear, '年份过滤生效');
+test('未标注年份的卷不计入近十年窗口',async()=>{
+  const papers=db.prepare("SELECT name FROM papers WHERE subjectName='公务员·行测'").all();
+  const request=normalizeRequest('公务员·行测',{year:10});
+  assert.equal(paperMatches({name:'缺少年份的测试卷'},request,now),false);
+  assert.equal(paperMatches({name:'省级'+(now-10)+'年测试卷'},request,now),false);
+  assert.equal(paperMatches({name:'省级'+(now-9)+'年测试卷'},request,now),true);
+  assert.equal(paperMatches({name:'省级'+(now+1)+'年测试卷'},request,now),false);
+  assert(papers.some(p=>!p.name.match(/^20\d{2}/) && paperMatches(p,request)));
+  const qs=await getQ(`/api/practice?subject=${XC}&year=10&n=30&custom=1`);
+  assertAllYearsGE(qs,now-9,'十年窗口');
 });
 
 // ==================== 离线端同构（lib/local-queries.mjs） ====================
 function offlineApi() {
   const odb = new DatabaseSync('app-assets/tiku_app.db', { readOnly: true });
   const engine = { get: (sql, ...p) => odb.prepare(sql).get(...p), all: (sql, ...p) => odb.prepare(sql).all(...p) };
-  return { api: createLocalApi(engine, engine, {}), close: () => odb.close() };
+  return { odb, api: createLocalApi(engine, engine, {}), close: () => odb.close() };
 }
 
-test('离线 subjects：行测 457 套/24457 题（与在线同口径）', () => {
-  const { api, close } = offlineApi();
-  const subs = api.subjects();
-  const xc = subs.find((s) => s.subjectName === '公务员·行测');
-  assert.equal(xc.papers, 457);
-  assert.equal(xc.questions, 24457);
-  close();
+test('离线科目、套卷、集合与题库版本快照一致',()=>{
+  const {api,odb,close}=offlineApi();
+  try {
+    assert.equal(fs.readFileSync('app-assets/db-version.txt','utf8').trim().split(/\s+/)[0],snapshot.version);
+    checkSubjects(odb,api.subjects(),snapshot.offline);
+  }finally{close();}
 });
 
-test('离线 year=3：返回题全部存在 2024+ 试卷', () => {
-  const { api, close } = offlineApi();
-  const qs = api.practice('公务员·行测', { n: 30, year: '3', custom: true });
-  for (const q of qs) {
-    const ys = yearsOf(q.id).map(yearNum).filter((n) => n > 0);
-    assert.ok(ys.some((n) => n >= 2024), `离线 year=3: 题 ${q.id} 无 >=2024 试卷（${ys.join(',')}）`);
-  }
-  assert.ok(qs.length >= 20, `离线 year=3 出题 ${qs.length}`);
-  close();
+test('离线 year=3：在离线库反查实际卷年',()=>{
+  const {api,odb,close}=offlineApi();
+  try {
+    const qs=api.practice('公务员·行测',{n:30,year:'3',custom:true});
+    assert.equal(qs.length,30);
+    assertAllYearsGE(qs,now-2,'离线近三年',odb);
+  }finally{close();}
 });
 
-test('离线 difficulty=hard：返回题难度全部 5-9', () => {
+test('离线 difficulty=hard：估算难度 7-9', () => {
   const { api, close } = offlineApi();
   const qs = api.practice('公务员·行测', { n: 30, difficulty: 'hard', custom: true });
-  assertAllDiffs(qs, 5, 9, '离线 hard');
+  assert(qs.every(q=>q.difficultyEst>=7 && q.difficultyEst<=9), '离线 hard');
   assert.ok(qs.length >= 15 && qs.length <= 30, `离线 hard 出题 ${qs.length}`);
   close();
 });
@@ -240,10 +237,10 @@ test('离线 custom & n=30：25-30 题', () => {
   close();
 });
 
-test('离线 group+difficulty：言语 easy 全 1-3', () => {
+test('离线 group+difficulty：言语估算难度 1-4', () => {
   const { api, close } = offlineApi();
   const qs = api.practice('公务员·行测', { group: '言语理解与表达', sub: '全部', difficulty: 'easy', custom: true, n: 10 });
-  assertAllDiffs(qs, 1, 3, '离线 group easy');
+  assert(qs.length && qs.every(q=>q.difficultyEst>=1 && q.difficultyEst<=4),'离线 group easy');
   close();
 });
 

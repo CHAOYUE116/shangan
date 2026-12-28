@@ -215,6 +215,7 @@ test('App 端技能库 CRUD + 解析优先级（IndexedDB mock）', async () => 
   global.indexedDB = {
     open(dbName) {
       const db = {
+        close() {},
         objectStoreNames: { contains: (s) => stores.has(`${dbName}::${s}`) },
         createObjectStore: (s) => { stores.set(`${dbName}::${s}`, new Map()); return {}; },
         transaction: (storeName) => {
@@ -226,7 +227,8 @@ test('App 端技能库 CRUD + 解析优先级（IndexedDB mock）', async () => 
             delete: (k) => fakeReq((r) => { map.delete(k); r.onsuccess && r.onsuccess(); }),
             openCursor: () => { const c = {}; queueMicrotask(() => { c.result = null; c.onsuccess && c.onsuccess(); }); return c; },
           }) };
-          queueMicrotask(() => tx.oncomplete && tx.oncomplete());
+          // IDB 先派发请求完成，再通知事务提交。
+          setImmediate(() => tx.oncomplete && tx.oncomplete());
           return tx;
         },
       };
