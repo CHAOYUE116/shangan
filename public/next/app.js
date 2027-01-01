@@ -82,14 +82,10 @@ function sheet(html) {
 }
 function closeSheet() { const w = $('#sheet'); w.hidden = true; w.innerHTML = ''; }
 
-const APP_VERSION = '1.0.2';
+const APP_VERSION = '1.0.3';
 
 let feedback;
-const DEFAULT_PROFILE = { examType: '公务员', province: '山东', examName: '2027 国考', examDate: '2026-11-29', dailyGoal: 20, scheme: '公务员·国考', excluded: [] };
-const DEFAULT_EXAM_BY_TYPE = {
-  '事业编': { name: '2027 事业单位联考', date: '2027-03-15' },
-  '三支一扶': { name: '2027 三支一扶', date: '2027-05-15' },
-};
+const DEFAULT_PROFILE = { examType: '公务员', province: '山东', examName: '公务员备考', examDate: '', dailyGoal: 20, scheme: '公务员·国考', excluded: [] };
 
 /* ---------- 考试组合（2026-11） ----------
  * 以前的毛病：科目是全局的，公基 2.3 万题占事业编 57%，随机 15 题里 8~9 道是公基；
@@ -105,13 +101,16 @@ const EXAM_SCHEMES = {
   '事业编·山西综合知识': { type: '事业编', subs: [['事业编·公基', 10]] },
   '三支一扶·综合知识': { type: '三支一扶', subs: [['事业编·公基', 6], ['事业编·职测', 4]] },
 };
-/** 当前档案对应的考试组合；档案里没写或写了不存在的，按类型兜底 */
+// 不能让另一个考试类型的组合进入每日抽题和模拟考试。
+function schemeNameFor(p) {
+  const type = p.examType || DEFAULT_PROFILE.examType;
+  if (EXAM_SCHEMES[p.scheme]?.type === type) return p.scheme;
+  if (type === '公务员' && /省考/.test(p.examName || '')) return '公务员·省考';
+  return Object.keys(EXAM_SCHEMES).find(name => EXAM_SCHEMES[name].type === type) || DEFAULT_PROFILE.scheme;
+}
 function currentScheme() {
-  const name = S.profile.scheme;
-  if (name && EXAM_SCHEMES[name]) return { name, ...EXAM_SCHEMES[name] };
-  const type = S.profile.examType || '公务员';
-  const hit = Object.entries(EXAM_SCHEMES).find(([, v]) => v.type === type);
-  return hit ? { name: hit[0], ...hit[1] } : { name: '公务员·国考', ...EXAM_SCHEMES['公务员·国考'] };
+  const name = schemeNameFor(S.profile);
+  return { name, ...EXAM_SCHEMES[name] };
 }
 /** 本场考试要练的科目（已剔除"我不考这科"的），按权重降序 */
 function schemeSubjects() {
@@ -139,31 +138,48 @@ function quotaFor(n, objectiveOnly = false) {
   while (left < 0) { const i = out.findIndex((o) => o.n > 0); if (i < 0) break; out[i].n -= 1; left++; }
   return out.filter((o) => o.n > 0);
 }
-// 档案自洽：类型不是公务员、考试名却还是默认的「2027 国考」时按类型换掉，
-// 否则首页、考试页会写「事业编考生在准备国考」，自相矛盾。
+// 旧档案只在内存里纠正不匹配的组合，原来的日期和自定义名称保留。
 function fixProfile(p) {
   if (!p) return p;
-  // 老档案没有 scheme（0.3.6 之前），按考试类型补一个默认组合，
-  // 否则 currentScheme() 会兜底到「国考」，事业编用户又会被带偏。
-  if (!p.scheme) {
-    const type = p.examType || '公务员';
-    const hit = Object.entries(EXAM_SCHEMES).find(([, v]) => v.type === type);
-    if (hit) p = { ...p, scheme: hit[0] };
-  }
-  if (!Array.isArray(p.excluded)) p = { ...p, excluded: [] };
-  if (!p.examType || p.examType === '公务员') return p;
-  if (p.examName && p.examName !== DEFAULT_PROFILE.examName && !/国考/.test(p.examName)) return p;
-  const d = DEFAULT_EXAM_BY_TYPE[p.examType];
-  if (!d) return p;
-  return { ...p, examName: d.name, examDate: d.date };
+  const scheme = schemeNameFor(p);
+  const {type, subs} = EXAM_SCHEMES[scheme];
+  const excluded = Array.isArray(p.excluded)
+    ? subs.map(([subject]) => subject).filter(subject => p.excluded.includes(subject)) : [];
+  const oldDefault = type !== '公务员' && /^(?:2027 )?国考$/.test(p.examName);
+  const examName = !p.examName || oldDefault ? type + '备考' : p.examName;
+  return { ...p, examType:type, examName, scheme, excluded:excluded.length===subs.length ? [] : excluded };
 }
+function changeExamType(profile, type) {
+  if (profile.examType === type) return profile;
+  const generated = !profile.examName || profile.examName === profile.examType+'备考' ||
+    Object.values(OB_DATES).some(rows => rows.some(row => row.name === profile.examName)) ||
+    /^(国考|省考|三支一扶|事业单位联考)$/.test(profile.examName);
+  const next = {...profile, examType:type, scheme:'', excluded:[]};
+  if (generated) next.examName = type+'备考';
+  return fixProfile(next);
+}
+let profiles;
 function loadProfile() {
-  try { return fixProfile(JSON.parse(localStorage.getItem('sg_profile') || 'null')); } catch { return null; }
+  try {
+    const raw = localStorage.getItem('sg_profile');
+    const clean = profiles.profileText(raw);
+    if (!clean) return null;
+    // 只清理旧档案中的引导临时值，不改动正式 AI 配置或重排考试目标。
+    if (clean !== raw) {
+      try { localStorage.setItem('sg_profile', clean); } catch { /* 本次仍使用过滤后的档案 */ }
+    }
+    return fixProfile(JSON.parse(clean));
+  } catch { return null; }
 }
-function saveProfile(p) { localStorage.setItem('sg_profile', JSON.stringify(p)); S.profile = p; }
+function saveProfile(value) {
+  const p = fixProfile(profiles.studyProfile(value));
+  if (!p) throw Error('备考档案格式无效');
+  localStorage.setItem('sg_profile', JSON.stringify(p));
+  S.profile = p;
+}
 
 const S = {
-  profile: loadProfile() || DEFAULT_PROFILE,
+  profile: DEFAULT_PROFILE,
   tab: 'home',
   subjects: [],
   stats: null,
@@ -214,17 +230,12 @@ function defaultSubject() {
   return pool.slice().sort((x, y) => (Number(y.questions) || 0) - (Number(x.questions) || 0))[0].subjectName;
 }
 function daysLeft() {
-  const d = new Date(S.profile.examDate + 'T00:00:00');
-  const now = new Date(); now.setHours(0, 0, 0, 0);
-  return Math.max(0, Math.ceil((d - now) / 86400000));
+  return Math.max(0, profiles.examDays(S.profile.examDate) ?? 0);
 }
-// 只根据本地日期展示状态。过期或未设日期时让用户自行确认下一次考试。
 function examDateStatus() {
-  const today = new Date();
-  today.setHours(0,0,0,0);
-  const exam = new Date(S.profile.examDate+'T00:00:00');
-  if (!Number.isFinite(exam.getTime()) || exam<today) return '设置考试日期';
-  return exam.getTime()===today.getTime() ? '今天考试' : `距考试 ${daysLeft()} 天`;
+  const left = profiles.examDays(S.profile.examDate);
+  if (left == null || left < 0) return '设置考试日期';
+  return left === 0 ? '今天考试' : `距考试 ${left} 天`;
 }
 
 function examDateLink() {
@@ -2290,7 +2301,8 @@ function renderDataPage() {
     const p2 = (n) => String(n).padStart(2, '0');
     const fmt = (ms) => {
       if (!ms) return '还没有';
-      const t = new Date(Number(ms));
+      // 自动备份记录使用毫秒，导入文件使用带时区的 ISO 日期。
+      const t = new Date(typeof ms === 'string' && !Number.isFinite(Number(ms)) ? ms : Number(ms));
       if (isNaN(t.getTime())) return '还没有';
       return `${t.getFullYear()}-${p2(t.getMonth() + 1)}-${p2(t.getDate())} ${p2(t.getHours())}:${p2(t.getMinutes())}`;
     };
@@ -3135,7 +3147,8 @@ async function runAiReview(force) {
       go('me');
       return;
     }
-    const dLeft = S.profile && S.profile.examDate ? Math.max(0, Math.ceil((new Date(S.profile.examDate).getTime() - Date.now()) / 86400000)) : null;
+    const interval = profiles.examDays(S.profile.examDate);
+    const dLeft = interval != null && interval >= 0 ? interval : null;
     const payload = {
       meta: { 距考试天数: dLeft, 目标分: Number(S.profile && S.profile.targetScore) || 70, 科目: examSubjectForAi(), 每日目标题量: Number(S.profile && S.profile.dailyGoal) || 20 },
       ...p,
@@ -4526,12 +4539,34 @@ document.addEventListener('click', (e) => {
   }
 });
 
+// 地址改变时，未提交的密钥也不能跟到另一个服务商。
+function clearPendingKey(selector) {
+  const field = $(selector);
+  if (!field || !field.value) return;
+  field.value = '';
+  toast('服务地址已改变，请重新填写对应的密钥');
+}
+document.addEventListener('input', ({target}) => {
+  if (target.id === 'ob-date' && S.ob?.step === 2) {
+    S.ob.draft.examDate = target.value;
+    S.ob.draft.examName = S.ob.draft.examType+'备考';
+    for (const button of $$('[data-ob-date]')) button.classList.remove('active');
+  }
+  if (target.id === 'ai-base') clearPendingKey('#ai-key');
+  if (target.id === 'ai-ob-base' && S.aiOb) {
+    S.aiOb.key = '';
+    clearPendingKey('#ai-ob-key');
+  }
+});
 document.addEventListener('change', (e) => {
   if (e.target && e.target.id === 'ai-base-preset') {
     const v = e.target.value;
     if (v && v !== '__custom__') {
       const input = $('#ai-base');
-      if (input) input.value = v;
+      if (input && input.value !== v) {
+        clearPendingKey('#ai-key');
+        input.value = v;
+      }
     }
   }
 });
@@ -5515,33 +5550,50 @@ async function sendAiFollowup() {
     task.patch({ chat: [...messages, { role: 'assistant', content: '追问失败：' + humanAiError(e.message) }] });
   } finally { finishAiTask(task); }
 }
+function captureProfileFields() {
+  const draft = S._draft;
+  if (!draft || !$('#pf-name')) return;
+  draft.examName = $('#pf-name').value;
+  draft.examDate = $('#pf-date').value;
+  draft.province = $('#pf-province').value;
+}
 function openProfile() {
+  const scroll = $('#pf-name') ? $('#sheet .sheet')?.scrollTop || 0 : 0;
   if (!S._draft) S._draft = { ...S.profile };
   const p = S._draft;
+  const provinces = p.province && !PROVINCES.includes(p.province) ? [p.province,...PROVINCES] : PROVINCES;
   sheet(`<div class="sheet-head"><b>备考档案</b><button class="sheet-close">✕</button></div>
-    <div class="filter-label">考试名称</div><input class="field" id="pf-name" value="${esc(p.examName || '')}" placeholder="如 2027 国考">
-    <div class="filter-label">考试日期</div><input class="field" id="pf-date" type="date" value="${esc(p.examDate || '')}">
+    <label for="pf-name" class="filter-label">考试名称</label><input class="field" id="pf-name" value="${esc(p.examName || '')}" placeholder="如 事业单位联考">
+    <div class="profile-pair">
+      <div>
+        <label for="pf-date" class="filter-label">考试日期（选填）</label><input class="field" id="pf-date" type="date" value="${esc(p.examDate || '')}">
+      </div>
+      <div>
+        <label class="filter-label" for="pf-province">省份</label>
+        <select class="field" id="pf-province">${provinces.map(x => `<option value="${esc(x)}" ${p.province === x ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select>
+      </div>
+    </div>
     <div class="filter-label">考试类型</div><div class="chips">${['公务员', '事业编', '三支一扶'].map((x) => `<button class="chip ${p.examType === x ? 'active' : ''}" data-profile-exam="${x}">${x}</button>`).join('')}</div>
-    <div class="filter-label">省份</div><div class="chips">${['全国', '山东', '江苏', '浙江', '广东', '河南', '四川'].map((x) => `<button class="chip ${p.province === x ? 'active' : ''}" data-profile-province="${x}">${x}</button>`).join('')}</div>
     <div class="filter-label">每日题量</div><div class="chips">${[15, 20, 30, 50].map((x) => `<button class="chip ${p.dailyGoal === x ? 'active' : ''}" data-profile-goal="${x}">${x} 题</button>`).join('')}</div>
     ${(() => {
       // 考试组合：决定「每日任务抽哪几科、各几道」，不跟着题库题量走
-      const sch = p.scheme || currentScheme().name;
+      const sch = schemeNameFor(p);
       const opts = Object.entries(EXAM_SCHEMES).filter(([, v]) => v.type === (p.examType || '公务员'));
       const cur = EXAM_SCHEMES[sch] || opts[0]?.[1];
-      return `<div class="filter-label">考试组合<span class="filter-hint" style="font-weight:400;color:var(--text-3);margin-left:6px">决定每天抽哪几科</span></div>
+      return `<div class="filter-label">考试组合<span class="filter-hint" style="font-weight:400;color:var(--text-3);margin-left:6px">决定练习科目</span></div>
         <div class="chips">${opts.map(([name]) => `<button class="chip ${name === sch ? 'active' : ''}" data-profile-scheme="${esc(name)}">${esc(name.split('·')[1] || name)}</button>`).join('')}</div>
-        ${cur ? `<div class="card-sub" style="margin-top:6px">每日任务按此比例分配：${cur.subs.map(([s, w]) => `${esc(s.split('·')[1])} ${w}`).join(' : ')}</div>` : ''}`;
+        ${cur ? `<div class="card-sub" style="margin:6px 0 14px">科目权重 · ${cur.subs.map(([s,w]) => esc(s.split('·')[1])+' '+w).join(' / ')}</div>` : ''}`;
     })()}
     ${(() => {
-      const sch = EXAM_SCHEMES[p.scheme || currentScheme().name];
+      const sch = EXAM_SCHEMES[schemeNameFor(p)];
       if (!sch) return '';
       const off = new Set(p.excluded || []);
-      return `<div class="filter-label">我不考（从选题池剔除）</div>
+      return `<div class="filter-label">不练的科目（至少保留一科）</div>
         <div class="chips">${sch.subs.map(([s]) => `<button class="chip ${off.has(s) ? 'active' : ''}" data-profile-exclude="${esc(s)}">${esc(s.split('·')[1])}</button>`).join('')}</div>
-        <div class="card-sub" style="margin-top:6px">选中的科目不会被每日任务和随机练习抽到，题库里仍可手动进入</div>`;
+        <div class="card-sub" style="margin-top:6px">选中后跳过该科目，仍可在题库中单独练习。</div>`;
     })()}
     <button class="btn btn-primary btn-block" style="margin-top:14px" data-act="profile-save">保存</button>`);
+  if (scroll) $('#sheet .sheet').scrollTop = scroll;
 }
 function applyTheme(mode) {
   const root = document.documentElement;
@@ -5552,21 +5604,24 @@ function applyTheme(mode) {
 
 document.addEventListener('click', (e) => {
   const ex = e.target.closest('[data-profile-exam]');
-  const pr = e.target.closest('[data-profile-province]');
   const gl = e.target.closest('[data-profile-goal]');
   const sc = e.target.closest('[data-profile-scheme]');
   const exd = e.target.closest('[data-profile-exclude]');
-  if (ex) { S._draft = { ...(S._draft || S.profile), examType: ex.dataset.profileExam }; openProfile(); return; }
-  if (pr) { S._draft = { ...(S._draft || S.profile), province: pr.dataset.profileProvince }; openProfile(); return; }
+  if (ex || gl || sc || exd) captureProfileFields();
+  if (ex) { S._draft = changeExamType(S._draft || S.profile, ex.dataset.profileExam); openProfile(); return; }
   if (gl) { S._draft = { ...(S._draft || S.profile), dailyGoal: Number(gl.dataset.profileGoal) }; openProfile(); return; }
-  if (sc) { S._draft = { ...(S._draft || S.profile), scheme: sc.dataset.profileScheme, excluded: [] }; openProfile(); return; }
+  if (sc) {
+    if (S._draft?.scheme === sc.dataset.profileScheme) return;
+    S._draft = { ...(S._draft || S.profile), scheme: sc.dataset.profileScheme, excluded: [] };
+    openProfile(); return;
+  }
   if (exd) {
     const cur = new Set((S._draft || S.profile).excluded || []);
     const k = exd.dataset.profileExclude;
     if (cur.has(k)) cur.delete(k); else cur.add(k);
     const arr = [...cur];
     // 不能把科目全剔了，否则每日任务无题可抽
-    const sch = EXAM_SCHEMES[(S._draft || S.profile).scheme || currentScheme().name];
+    const sch = EXAM_SCHEMES[schemeNameFor(S._draft || S.profile)];
     if (sch && arr.length >= sch.subs.length) { toast('至少要留一科'); return; }
     S._draft = { ...(S._draft || S.profile), excluded: arr }; openProfile(); return;
   }
@@ -5574,16 +5629,35 @@ document.addEventListener('click', (e) => {
   const obProv = e.target.closest('[data-ob-province]');
   const obDate = e.target.closest('[data-ob-date]');
   const obGoal = e.target.closest('[data-ob-goal]');
-  if (obExam) { S.ob.draft.examType = obExam.dataset.obExam; const ds = OB_DATES[S.ob.draft.examType]; S.ob.draft.examName = ds[0].name; S.ob.draft.examDate = ds[0].date; renderOnboarding(); return; }
+  if (obExam) {
+    const d = S.ob.draft;
+    if (obExam.dataset.obExam !== d.examType) {
+      S.ob.draft = { ...d, examType:obExam.dataset.obExam, examName:obExam.dataset.obExam+'备考', examDate:'' };
+    }
+    renderOnboarding(); return;
+  }
   if (obProv) { S.ob.draft.province = obProv.dataset.obProvince; renderOnboarding(); return; }
-  if (obDate) { S.ob.draft.examDate = obDate.dataset.obDate; S.ob.draft.examName = obDate.dataset.obName; renderOnboarding(); return; }
+  if (obDate) {
+    S.ob.draft.examDate = obDate.dataset.obDate;
+    S.ob.draft.examName = obDate.dataset.obName;
+    renderOnboarding(); return;
+  }
   if (obGoal) { S.ob.draft.dailyGoal = Number(obGoal.dataset.obGoal); renderOnboarding(); return; }
-  if (e.target.closest('[data-ob-skills]')) { S.ob.draft.skills = S.ob.draft.skills === false; renderOnboarding(); return; }
+  if (e.target.closest('[data-ob-skills]')) {
+    const draft = S.ob.draft;
+    draft.aiKey = $('#ob-ai-key')?.value ?? '';
+    draft.aiModel = $('#ob-ai-model')?.value ?? '';
+    draft.skills = draft.skills === false;
+    renderOnboarding(); return;
+  }
   const obGw = e.target.closest('[data-ob-gw]');
   if (obGw) {
-    S.ob.draft.aiKey = ($('#ob-ai-key')?.value || S.ob.draft.aiKey || '').trim();
+    const i = Number(obGw.dataset.obGw);
+    if (i === S.ob.draft.aiGw) return;
+    clearPendingKey('#ob-ai-key');
+    S.ob.draft.aiKey = '';
     S.ob.aiState = null;
-    S.ob.draft.aiGw = Number(obGw.dataset.obGw);
+    S.ob.draft.aiGw = i;
     const g = AI_GATEWAYS[S.ob.draft.aiGw] || {};
     S.ob.draft.aiModel = g.model || '';
     S.ob.draft.aiBase = g.url || '';
@@ -5592,9 +5666,18 @@ document.addEventListener('click', (e) => {
   }
   if (e.target.closest('[data-ob-ai-skip]')) { try { localStorage.setItem(AI_OB_KEY, 'skip'); } catch { /* ignore */ } S.ob.aiState = null; S.ob.step = 4; renderOnboarding(); return; }
   if (e.target.closest('[data-ob-ai-next]')) { obTestAi(); return; }
-  if (e.target.closest('[data-ob-next]')) { S.ob.step = Math.min(4, S.ob.step + 1); renderOnboarding(); return; }
+  if (e.target.closest('[data-ob-next]')) {
+    if (S.ob.step === 2) {
+      const date = $('#ob-date');
+      if (!date.checkValidity() || (date.value && (profiles.examDays(date.value) ?? -1) < 0)) {
+        toast('请选择今天或以后的日期，也可以留空'); date.focus(); return;
+      }
+      S.ob.draft.examDate = date.value;
+    }
+    S.ob.step = Math.min(4, S.ob.step + 1); renderOnboarding(); return;
+  }
   if (e.target.closest('[data-ob-back]')) { S.ob.aiState = null; S.ob.step = Math.max(0, S.ob.step - 1); renderOnboarding(); return; }
-  if (e.target.closest('[data-ob-skip]')) { saveProfile(DEFAULT_PROFILE); S.ob = null; $('#onboard').hidden = true; flushUpdPending(); loadHome().then(() => go('home')).catch(() => go('home')); return; }
+  if (e.target.closest('[data-ob-skip]')) { saveProfile(S.ob.draft); S.ob = null; $('#onboard').hidden = true; flushUpdPending(); loadHome().then(() => go('home')).catch(() => go('home')); return; }
   if (e.target.closest('[data-ob-finish-skip]') || e.target.closest('[data-ob-finish]')) {
     const skipDiag = !!e.target.closest('[data-ob-finish-skip]');
     const want = S.ob.draft.skills !== false;
@@ -5633,7 +5716,9 @@ document.addEventListener('click', (e) => {
     const gwBtn = e.target.closest('[data-ai-ob-gw]');
     if (gwBtn) {
       const i = Number(gwBtn.dataset.aiObGw);
-      S.aiOb.key = ($('#ai-ob-key')?.value || '').trim() || S.aiOb.key;
+      if (i === S.aiOb.gw) return;
+      clearPendingKey('#ai-ob-key');
+      S.aiOb.key = '';
       S.aiOb.gw = i;
       S.aiOb.model = AI_GATEWAYS[i].model || '';
       S.aiOb.base = AI_GATEWAYS[i].url || '';
@@ -5646,13 +5731,12 @@ document.addEventListener('click', (e) => {
   if (pt) { S.profile = { ...S.profile, targetScore: Number(pt.dataset.planTarget) }; saveProfile(S.profile); go('exam'); return; }
   if (pm) { S.profile = { ...S.profile, minutes: Number(pm.dataset.planMin) }; saveProfile(S.profile); go('exam'); return; }
   if (e.target.closest('[data-act="profile-save"]')) {
-    const p = {
-      ...S.profile,
-      ...(S._draft || {}),
-      examName: ($('#pf-name')?.value || '').trim() || S.profile.examName,
-      examDate: $('#pf-date')?.value || S.profile.examDate,
-    };
-    saveProfile(p); S._draft = null; closeSheet(); loadHome().then(() => go('home')).catch(() => go('home'));
+    captureProfileFields();
+    const p = S._draft || S.profile;
+    const saved = {...p, examName:(p.examName || '').trim() || p.examType+'备考'};
+    saveProfile(saved);
+    S._draft = null;
+    closeSheet(); loadHome().then(() => go('home')).catch(() => go('home'));
   }
 });
 
@@ -5676,19 +5760,30 @@ const PROVINCES = [
 ];
 function openOnboarding() {
   // 默认按事业单位考生走（用户群主体），省份默认浙江
-  const ds0 = OB_DATES['事业编'][0];
-  S.ob = { step: 0, draft: { examType: '事业编', province: '浙江', examName: ds0.name, examDate: ds0.date, dailyGoal: 20, targetScore: 70, minutes: 90, skills: true, aiGw: 0, aiKey: '', aiModel: (AI_GATEWAYS[0] || {}).model || '', aiBase: (AI_GATEWAYS[0] || {}).url || '' } };
+  S.ob = { step: 0, draft: { examType: '事业编', province: '浙江', examName: '事业编备考', examDate: '', dailyGoal: 20, targetScore: 70, minutes: 90, skills: true, aiGw: 0, aiKey: '', aiModel: (AI_GATEWAYS[0] || {}).model || '', aiBase: (AI_GATEWAYS[0] || {}).url || '' } };
   renderOnboarding();
 }
 function renderOnboarding() {
   const ob = S.ob; const d = ob.draft; const el = $('#onboard'); el.hidden = false;
-  const dates = OB_DATES[d.examType] || OB_DATES['公务员'];
+  const dates = (OB_DATES[d.examType] || []).filter(x => (profiles.examDays(x.date) ?? -1) >= 0);
   if (ob.step === 0) {
-    el.innerHTML = `<div class="ob-body"><div class="ob-kicker">第一次见面</div><div class="ob-title">你准备考什么？</div><div class="ob-sub">选好方向，题库、试卷和推荐都会跟着变</div><div class="ob-cards">${['公务员', '事业编', '三支一扶'].map((x) => `<button class="ob-card ${d.examType === x ? 'active' : ''}" data-ob-exam="${x}"><b>${x}</b><span>${x === '公务员' ? '国考 / 省考' : x === '事业编' ? '职测 / 综应 / 公基' : '公基 / 行测'}</span></button>`).join('')}</div></div><div class="ob-foot"><button class="btn btn-ghost" data-ob-skip>先随便逛逛</button><button class="btn btn-primary" data-ob-next>下一步</button></div>`;
+    el.innerHTML = `<div class="ob-body"><div class="ob-kicker">第一次见面</div><div class="ob-title">你准备考什么？</div><div class="ob-sub">选好方向，题库、试卷和推荐都会跟着变</div><div class="ob-cards">${['公务员', '事业编', '三支一扶'].map((x) => `<button class="ob-card ${d.examType === x ? 'active' : ''}" data-ob-exam="${x}"><b>${x}</b><span>${x === '公务员' ? '国考 / 省考' : x === '事业编' ? '职测 / 综应 / 公基' : '公基 / 职测'}</span></button>`).join('')}</div></div><div class="ob-foot"><button class="btn btn-ghost" data-ob-skip>先随便逛逛</button><button class="btn btn-primary" data-ob-next>下一步</button></div>`;
   } else if (ob.step === 1) {
     el.innerHTML = `<div class="ob-body"><div class="ob-kicker">第 2 步 / 共 5 步</div><div class="ob-title">目标省份</div><div class="ob-sub">省考、事业单位统考的卷子按省份区分</div><div class="ob-grid">${PROVINCES.map((x) => `<button class="ob-chip ${d.province === x ? 'active' : ''}" data-ob-province="${x}">${x}</button>`).join('')}</div></div><div class="ob-foot"><button class="btn btn-ghost" data-ob-back>上一步</button><button class="btn btn-primary" data-ob-next>下一步</button></div>`;
   } else if (ob.step === 2) {
-    el.innerHTML = `<div class="ob-body"><div class="ob-kicker">第 3 步 / 共 5 步</div><div class="ob-title">目标和节奏</div><div class="ob-sub">用来算倒计时、每日任务和组卷难度</div><div class="ob-label">考试</div><div class="ob-list">${dates.map((x) => `<button class="ob-row ${d.examName === x.name ? 'active' : ''}" data-ob-date="${x.date}" data-ob-name="${x.name}"><span>${x.name}</span><span class="muted">${x.date}</span></button>`).join('')}</div><div class="ob-label">每日目标</div><div class="ob-grid four">${[15, 20, 30, 50].map((n) => `<button class="ob-chip ${d.dailyGoal === n ? 'active' : ''}" data-ob-goal="${n}">${n} 题</button>`).join('')}</div></div><div class="ob-foot"><button class="btn btn-ghost" data-ob-back>上一步</button><button class="btn btn-primary" data-ob-next>下一步</button></div>`;
+    const today = new Date();
+    const min = [today.getFullYear(),String(today.getMonth()+1).padStart(2,'0'),String(today.getDate()).padStart(2,'0')].join('-');
+    el.innerHTML = `<div class="ob-body">
+      <div class="ob-kicker">第 3 步 / 共 5 步</div><div class="ob-title">目标和节奏</div>
+      <div class="ob-sub">${esc(d.examType)} · ${esc(d.province)}。每天想练多少题？</div>
+      <div class="ob-label">每日目标</div>
+      <div class="ob-grid four">${[15,20,30,50].map(n => `<button class="ob-chip ${d.dailyGoal === n ? 'active' : ''}" data-ob-goal="${n}">${n} 题</button>`).join('')}</div>
+      <label class="ob-label" style="display:block" for="ob-date">考试日期（选填）</label>
+      <input class="field" type="date" id="ob-date" min="${min}" value="${esc(d.examDate || '')}">
+      <div class="ob-hint">日期还没定可以留空。之后可在「我的」顶部点「编辑」补上，首页会显示倒计时。</div>
+      ${dates.length ? `<div class="ob-label">参考日期 · 请以考试公告为准</div><div class="ob-list">${dates.map(x =>
+        `<button class="ob-row ${d.examDate === x.date && d.examName === x.name ? 'active' : ''}" data-ob-date="${x.date}" data-ob-name="${esc(x.name)}"><span>${esc(x.name)}</span><span class="muted">${x.date}</span></button>`).join('')}</div>` : ''}
+    </div><div class="ob-foot"><button class="btn btn-ghost" data-ob-back>上一步</button><button class="btn btn-primary" data-ob-next>下一步</button></div>`;
   } else if (ob.step === 3) {
     const gw = AI_GATEWAYS[d.aiGw] || AI_GATEWAYS[0];
     const st = ob.aiState || {};
@@ -5698,8 +5793,8 @@ function renderOnboarding() {
       : st.status === 'fail'
         ? `<div class="ob-ai-state fail">✕ 没通：${esc(st.msg || '检查 Key / 模型名 / 网络')}<br><span class="muted">可以改完再试，或点左下角「先跳过」</span></div>`
         : '';
-    el.innerHTML = `<div class="ob-body"><div class="ob-kicker">第 4 步 / 共 5 步</div><div class="ob-title">接一个 AI</div><div class="ob-sub">讲题、申论批改、排计划都靠它。Key 只存在这台手机上。</div>
-      <div class="ob-flag"><b>建议这一步就填好</b><br>不填 Key：做完题看不到 AI 讲题、申论没人批改、也排不出计划。<br>填完点下面的 <b>测试并下一步</b>，真的通了才放行；不想配就点 <b>先跳过</b>，做题、统计、引擎都不受影响。</div>
+    el.innerHTML = `<div class="ob-body"><div class="ob-kicker">第 4 步 / 共 5 步 · 可跳过</div><div class="ob-title">AI 辅助学习</div><div class="ob-sub">刷题、看已有解析和统计都可以离线使用。</div>
+      <div class="ob-flag">需要 AI 讲题、批改或学情分析时，可以使用自己的密钥连接服务商。相关内容将发送给所选服务商，可能产生费用。也可稍后在「我的 → AI 设置」中配置。</div>
       <div class="ob-list">${AI_GATEWAYS.map((x, i) => `<button class="ob-row ${d.aiGw === i ? 'active' : ''}" data-ob-gw="${i}"><span>${esc(x.label)}${x.tip ? `<br><span class="muted" style="font-size:12px">${esc(x.tip)}</span>` : ''}</span><span class="muted">${d.aiGw === i ? '已选' : ''}</span></button>`).join('')}</div>
       <div class="ob-label">API Key <span class="ob-req">必填</span></div>
       <input class="field ${st.status === 'fail' ? 'field-bad' : ''}" id="ob-ai-key" type="password" value="${esc(d.aiKey || '')}" placeholder="粘贴 Key，一般以 sk- 开头">
@@ -5766,8 +5861,8 @@ function renderAiOnboard() {
     el.innerHTML = `<div class="ob-body">
       <div class="ob-kicker">第 1 步 / 共 2 步</div>
       <div class="ob-title">选一个服务商</div>
-      <div class="ob-sub">本质是按量买 token。讲一道题的成本大约几厘钱。</div>
-      <div class="ob-flag"><b>Key 一定要填</b><br>不填 Key：AI 讲题点不动、申论没人批改、也排不出计划。<br>填完点 <b>测试并下一步</b> —— 真的回话了才放行；连不上就只能「跳过」。</div>
+      <div class="ob-sub">AI 服务需要联网，费用以服务商为准。</div>
+      <div class="ob-flag">请输入与所选服务商匹配的密钥。可以先跳过，离线练习和统计照常可用。</div>
       <div class="ob-list">${AI_GATEWAYS.map((x, i) => `<button class="ob-row ${ob.gw === i ? 'active' : ''}" data-ai-ob-gw="${i}"><span>${esc(x.label)}${x.tip ? `<br><span class="muted" style="font-size:12px">${esc(x.tip)}</span>` : ''}</span><span class="muted">${ob.gw === i ? '已选' : ''}</span></button>`).join('')}</div>
       <div class="ob-label">API Key <span class="ob-req">必填</span></div>
       <input class="field" id="ai-ob-key" type="password" value="${esc(ob.key)}" placeholder="粘贴 Key，一般以 sk- 开头">
@@ -6188,10 +6283,13 @@ function resumeWeeklyBackup() {
 
 (async function boot() {
   const T0 = performance.now();
-  const [timing,gradingModule,media,feedbackUi,index]=await Promise.all([
+  const [timing,gradingModule,media,feedbackUi,index,profileModule]=await Promise.all([
     import('../lib/practice-state.js'),import('../lib/grading.js'),import('../lib/image-assets.js'),import('../lib/feedback-ui.js'),
     fetch('image-index.json').then(r=>r.ok?r.json():{}).catch(()=>({})),
+    import('../lib/study-profile.js'),
   ]);
+  profiles = profileModule;
+  S.profile = loadProfile() || DEFAULT_PROFILE;
   practiceState=timing;grading=gradingModule;
   feedback=feedbackUi.createFeedback({sheet,closeSheet,toast,esc});
   questionHtml=media.questionHtml;

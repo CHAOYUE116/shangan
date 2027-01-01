@@ -50,7 +50,8 @@ await context.addInitScript((version)=>{
    readFile:async({path})=>{if(!window.__files[path])throw Error('missing');return {data:window.__files[path]}},
    getUri:async()=>({uri:''}),readdir:async()=>({files:[]}),deleteFile:async()=>{}
  }}};
- localStorage.setItem('sg_profile',JSON.stringify({examType:'公务员',province:'山东',examName:'国考',examDate:'2027-11-28',dailyGoal:20,scheme:'公务员·国考',excluded:[]}));
+ // 模拟正常重启，不覆盖上一次实际保存的备考档案。
+ if (localStorage.getItem('sg_profile') === null) localStorage.setItem('sg_profile',JSON.stringify({examType:'公务员',province:'山东',examName:'国考',examDate:'2027-11-28',dailyGoal:20,scheme:'公务员·国考',excluded:[]}));
  localStorage.setItem('sg_ai_onboard','skip');localStorage.setItem('sg_skills_seeded','1');localStorage.setItem('sg_settings_v1',JSON.stringify({autoNext:false}));
 },version);
 const boot=async()=>{await page.goto(origin+'/');await page.waitForFunction(()=>window.__BOOT__?.some(x=>x[0]==='home-rendered'));await page.evaluate(async()=>{await window.__LOCAL_API_PROMISE__;});};

@@ -97,3 +97,44 @@ await withApp(async ({page}) => {
  assert.deepEqual(others[0].modules.sort(),Object.keys(expected).sort());
  console.log('✓ 行测、职测、公基各六模块，整组材料及恢复测评后章节一致');
 });
+
+await withApp(async({page,boot})=>{
+ const pending=await page.evaluate(async()=>{
+   const first=await buildNewQuestions(8);
+   startPractice(first,'切换考试前的练习',dailySubject(),'new');
+   S.practice.idx=2;
+   saveSession();
+   clearInterval(S.practice.timer);
+   S.practice.open=false;
+   $('#practice').hidden=true;
+   S._draft=null;
+   openProfile();
+   return {raw:localStorage.getItem(SESSION_KEY),ids:first.map(x=>[x.id,x.paperId]),subject:first[0].subject};
+ });
+ assert.ok(pending.raw && pending.ids.length>=3);
+ assert.equal(pending.subject,'公务员·行测');
+ await page.locator('[data-profile-exam="事业编"]').click();
+ await page.locator('[data-act=profile-save]').click();
+ await boot();
+ const exam=await page.evaluate(async()=>{
+   const daily=await buildNewQuestions(10);
+   return {scheme:currentScheme().name,subject:dailySubject(),subjects:[...new Set(daily.map(q=>q.subject))],
+     count:daily.length,raw:localStorage.getItem(SESSION_KEY)};
+ });
+ assert.equal(exam.scheme,'事业编·联考A类');
+ assert.equal(exam.subject,'事业编·职测');
+ assert.deepEqual(exam.subjects,['事业编·职测']);
+ assert.equal(exam.count,10);
+ assert.equal(exam.raw,pending.raw);
+ await page.evaluate(()=>{S._draft=null;openProfile()});
+ await page.locator('[data-profile-exam="公务员"]').click();
+ await page.locator('[data-act=profile-save]').click();
+ await boot();
+ const resumed=await page.evaluate(async()=>{
+   await resumeSession();
+   clearInterval(S.practice.timer);
+   return {open:S.practice.open,idx:S.practice.idx,ids:S.practice.qs.map(q=>[q.id,q.paperId])};
+ });
+ assert.deepEqual(resumed,{open:true,idx:2,ids:pending.ids});
+ console.log('✓ 行测练习中断后切换至事业编，10 道新题全部为职测，切回后从第 3 题恢复原卷');
+});

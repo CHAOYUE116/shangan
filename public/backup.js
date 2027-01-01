@@ -13,12 +13,13 @@
 'use strict';
 
 import { DEFAULT_VERSION as STORE_VERSION } from './idb-store.js';
+import { profilePrefs } from './lib/study-profile.js';
 import { bytesToBase64, base64ToBytes, encryptBackup, decryptBackup, protectLocalConfig, readLocalConfig } from './lib/backup-crypto.js';
 export { bytesToBase64 } from './lib/backup-crypto.js';
 
 export const FORMAT = 'kaogong-backup';
 export const FORMAT_VERSION = 2;
-export const APP_VERSION = '1.0.2';
+export const APP_VERSION = '1.0.3';
 
 const TABLES = {
   records: ['records','records'], favorites: ['favorites','favorites'], notes: ['notes','notes'],
@@ -137,7 +138,7 @@ function exportPrefs() {
       if (v != null) out[k] = v;
     }
   }
-  return out;
+  return profilePrefs(out);
 }
 
 /**
@@ -194,6 +195,10 @@ export function makeCounts(data) {
 
 /** 用已采集的数据组装完整备份对象（含校验值）；UI 部分导出与全量导出共用 */
 export async function buildPayloadFromData(data, opts = {}) {
+  if (data.prefs) data = { ...data, prefs: profilePrefs(data.prefs) };
+  if (opts.includeKeys !== true && Array.isArray(data.agents) && data.agents.some(a => a?.api_key)) {
+    data = { ...data, agents: data.agents.map(a => a?.api_key ? { ...a, api_key:'', _has_key:true } : a) };
+  }
   const checksum = await sha256Hex(JSON.stringify(data));
   return {
     format: FORMAT,
@@ -246,7 +251,7 @@ export { buildPlan, questionHash, recordKey } from './lib/backup-plan.js';
 
 export async function planImport(store, data, mode = 'merge') {
   const current = mode === 'replace' ? {} : await collectData(store, { includeImages: true });
-  return buildPlan(current, data, mode);
+  return buildPlan(current, data.prefs ? { ...data, prefs:profilePrefs(data.prefs,true) } : data, mode);
 }
 
 // ---------- 导入执行 ----------
@@ -311,6 +316,7 @@ function validateRows(data, mode) {
 
 // 独立于主库的两处存储。恢复时先去掉本次新增的键以释放空间，再逐项还原。
 function restorePrefs(prefs) {
+  prefs = profilePrefs(prefs,true);
   for (const key of Object.keys(exportPrefs())) if (!owns(prefs,key)) localStorage.removeItem(key);
   for (const [key,value] of Object.entries(prefs)) if (allowedPref(key) && localStorage.getItem(key) !== String(value)) localStorage.setItem(key, String(value));
 }
@@ -418,6 +424,7 @@ async function applyLocked(store, payload, mode, opts) {
   await validatePayload(payload);
   // 旧版勾选部分导出时会用 [] 代替未勾选的分区，不能据此清空本机对应表。
   const data = { ...payload.data };
+  if (data.prefs) data.prefs = profilePrefs(data.prefs,true);
   const replace = mode === 'replace';
   if (replace && Number(payload.formatVersion) === 1 && !opts.undo) {
     for (const [key, value] of Object.entries(data)) {

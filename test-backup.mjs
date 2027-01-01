@@ -99,3 +99,31 @@ test('validatePayload：格式/版本/缺字段被拒', async () => {
   await assert.rejects(() => validatePayload({ ...base, checksum: '' }), /缺少校验值/);
   await assert.rejects(() => validatePayload({ ...base, data: { records: 'not-array' } }), /不是数组/);
 });
+
+test('备考档案保留学习设置，导出不携带引导页临时配置',async()=>{
+  const {profileText,profilePrefs}=await import('./public/lib/study-profile.js');
+  const profile={examType:'事业编',examDate:'2027-09-17',dailyGoal:30,extension:{series:'保留'}};
+  const fixture=JSON.stringify({...profile,aiKey:'example-only',api_key:'example-only',aiBase:'example-only',aiModel:'example-only',aiGw:1});
+  const clean=JSON.stringify(profile);
+  const prefs={sg_profile:fixture,theme:'dark'};
+  assert.equal(profileText(fixture),clean);
+  assert.equal(profileText(clean),clean);
+  assert.equal(profileText(JSON.stringify(profile,null,2)),JSON.stringify(profile,null,2));
+  assert.equal(profileText('not-json'),null);
+  assert.equal(profileText('[]'),null);
+  assert.deepEqual(profilePrefs(prefs,true),{sg_profile:clean,theme:'dark'});
+  assert.throws(()=>profilePrefs({sg_profile:'bad'},true),/备考档案/);
+  for(const includeKeys of [false,true]){
+    const exported=await buildPayloadFromData({prefs},{includeKeys});
+    assert.equal(exported.data.prefs.sg_profile,clean);
+    assert.equal(JSON.stringify(exported).includes('example-only'),false);
+    await validatePayload(exported);
+  }
+  assert.equal(prefs.sg_profile,fixture,'不能修改原始备份内容');
+  const malformed=await buildPayloadFromData({prefs:{sg_profile:'{"aiKey":"example-only"',theme:'light'}});
+  assert.deepEqual(malformed.data.prefs,{theme:'light'});
+  const raw={agents:[{id:1,api_key:'example-only'}]};
+  assert.equal((await buildPayloadFromData(raw)).data.agents[0].api_key,'');
+  assert.equal((await buildPayloadFromData(raw,{includeKeys:true})).data.agents[0].api_key,'example-only');
+  assert.equal(raw.agents[0].api_key,'example-only');
+});
