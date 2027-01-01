@@ -82,7 +82,7 @@ function sheet(html) {
 }
 function closeSheet() { const w = $('#sheet'); w.hidden = true; w.innerHTML = ''; }
 
-const APP_VERSION = '1.0.3';
+const APP_VERSION = '1.0.4';
 
 let feedback;
 const DEFAULT_PROFILE = { examType: '公务员', province: '山东', examName: '公务员备考', examDate: '', dailyGoal: 20, scheme: '公务员·国考', excluded: [] };
@@ -417,28 +417,51 @@ function dueLine(list) {
 /* ---------- 练习现场（自动保存 / 恢复） ---------- */
 let practiceState, grading;
 const SESSION_KEY = 'sg_session_v1';
-function loadSession() {
+// 查阅笔记、收藏、错题或搜索结果时单独存放单题作答。正式练习即使只有一题也沿用原断点。
+const LOOKUP_KEY = 'sg_lookup_session_v1';
+function loadSession(key = SESSION_KEY) {
   try {
-    const s = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
+    const s = JSON.parse(localStorage.getItem(key) || 'null');
     if (!s || !Array.isArray(s.ids) || !s.ids.length) return null;
+    if (key === LOOKUP_KEY && (s.kind !== 'lookup' || s.exam || s.ids.length !== 1)) return null;
     if (Date.now() - (s.ts || 0) > 3 * 86400000) return null;
-    // 档案换了考试组合之后，旧科目（如公务员·行测）的现场不该再出现在首页
-    if (s.subject && notInScheme(s.subject)) return null;
+    // 首页按当前备考组合显示，回顾里的单题可以来自其他科目的旧笔记。
+    if (key === SESSION_KEY && s.subject && notInScheme(s.subject)) return null;
     return s;
   } catch { return null; }
+}
+function hasLookupWork(P) {
+  const a = P.answers?.[0];
+  return !!(P.flagged?.[0] || hasSel(P.selected) || a?.confirmed || a?.text || a?.grade ||
+    a?.ai || a?.chat?.length || a?.chatDraft);
 }
 function saveSession() {
   const P = S.practice;
   if (!P.open || !P.qs.length) return;
   try {
-    localStorage.setItem(SESSION_KEY, JSON.stringify(practiceState.serializeSession(P)));
+    // 只浏览题目时不产生进度，也不顶掉上一道单题的未完成作答。
+    if (P.kind === 'lookup' && !hasLookupWork(P)) {
+      clearSession();
+      return true;
+    }
+    const key = P.kind === 'lookup' ? LOOKUP_KEY : SESSION_KEY;
+    localStorage.setItem(key, JSON.stringify(practiceState.serializeSession(P)));
     return true;
   } catch {
     toast('本机空间不足，进度未保存。请先释放空间再退出。', 3600);
     return false;
   }
 }
-function clearSession() { try { localStorage.removeItem(SESSION_KEY); } catch { /* ignore */ } }
+function clearSession() {
+  try {
+    const P = S.practice;
+    if (P.kind === 'lookup') {
+      // 只有退出/完成的是当前保存的那一次作答，才允许清掉它。
+      const own = JSON.parse(localStorage.getItem(LOOKUP_KEY) || 'null');
+      if (P.submissionId && own?.submissionId === P.submissionId) localStorage.removeItem(LOOKUP_KEY);
+    } else localStorage.removeItem(SESSION_KEY);
+  } catch { /* ignore */ }
+}
 function saveCurrentAnswer() {
   const P = S.practice;
   if (!P.qs.length) return;
@@ -1759,10 +1782,16 @@ function reviewTraining(shown) {
 
 function renderReview() {
   const tab = S.review.tab;
+  const lookup = loadSession(LOOKUP_KEY);
   const tabs = [['wrong', '错题'], ['fav', '收藏'], ['notes', '笔记'], ['essay', '批改']];
   const head = `
   <div class="topline"><span class="eyebrow">回顾</span></div>
   <h1 class="page-title">复习与收藏</h1>
+  ${lookup ? `<button class="continue-card home-resume" data-act="resume-lookup">
+    <span class="subject-ico">${iconFor('')}</span>
+    <span class="continue-main"><b class="continue-title">继续单题练习</b>
+      <span class="continue-sub">${esc(lookup.subject || lookup.title || '单题')}</span>
+    </span><span aria-hidden="true">›</span></button>` : ''}
   <div class="segmented">${tabs.map(([k, t]) => `<button class="seg ${tab === k ? 'active' : ''}" data-review-tab="${k}" aria-pressed="${tab===k}">${t}</button>`).join('')}</div>`;
   if (tab === 'essay') return head + essayBlock();
   const raw = tab === 'wrong' ? S.review.data.wrong : tab === 'fav' ? S.review.data.fav : S.review.data.notes;
@@ -3532,7 +3561,9 @@ function startPractice(qs, title, subject, kind = '', restore = null, kp = '') {
     loadAnswerState();
   }
   startPracticeTimer(P);
-  try { localStorage.setItem('sg_last', JSON.stringify({ subject, title: P.title, ts: Date.now() })); } catch { /* ignore */ }
+  if (P.kind !== 'lookup') {
+    try { localStorage.setItem('sg_last', JSON.stringify({ subject, title: P.title, ts: Date.now() })); } catch { /* ignore */ }
+  }
   $('#practice').hidden = false;
   renderPractice();
   saveSession();
@@ -3938,8 +3969,25 @@ async function openQuestionById(id,title,paperId) {
       return;
     }
     if (!q || q.id == null) { toast('题目不存在'); return; }
-    startPractice([q], title || '单题重做', q.subject || '');
+    startPractice([q], title || '单题重做', q.subject || '', 'lookup');
   } catch (e) { toast(e.message); }
+}
+
+// 顶部返回按钮和 Android 系统返回键共用同一套保存规则。
+function leavePractice() {
+  const P = S.practice;
+  saveCurrentAnswer();
+  tickQCost();
+  if (!saveSession()) return true;
+  P.tasks?.cancelAll(); P.open = false; resumeWeeklyBackup();
+  clearInterval(P.timer);
+  const el = $('#practice');
+  if (el) el.hidden = true;
+  if (S.tab === 'home' || (S.tab === 'review' && P.kind === 'lookup')) refreshView();
+  if (P.kind === 'lookup') {
+    if (hasLookupWork(P)) toast('单题已保存，可在「回顾」继续');
+  } else toast(P.exam ? '已保存，限时考试继续计时' : '已保存，可在首页继续');
+  return true;
 }
 
 /* ---------- 事件 ---------- */
@@ -4097,16 +4145,7 @@ document.addEventListener('click', (e) => {
     sheet(`<div class="sheet-head"><b>参考答案</b><button class="sheet-close">✕</button></div><div class="ai-out">${esc(q.analysis || '暂无参考答案')}</div>`);
     return;
   }
-  if (e.target.closest('#p-close')) {
-    saveCurrentAnswer();
-    tickQCost();
-    if (!saveSession()) return true;
-    S.practice.tasks?.cancelAll(); S.practice.open = false; resumeWeeklyBackup();
-    clearInterval(S.practice.timer);
-    $('#practice').hidden = true;
-    toast(S.practice.exam ? '已保存，限时考试继续计时' : '已保存，可在首页继续');
-    return;
-  }
+  if (e.target.closest('#p-close')) return leavePractice();
   const th = e.target.closest('[data-theme-set]');
   if (th) { applyTheme(th.dataset.themeSet); return; }
   const sm = e.target.closest('[data-smart]');
@@ -4229,6 +4268,7 @@ document.addEventListener('click', (e) => {
   if (a === 'open-q') { openQuestionById(act.dataset.id,null,act.dataset.paper); return; }
   if (a === 'exam') { startExam(Number(act.dataset.n) || 20, '模拟考试'); return; }
   if (a === 'continue' || a === 'resume-session') { resumeSession(); return; }
+  if (a === 'resume-lookup') { resumeSession(LOOKUP_KEY); return; }
   if (a === 'plan') { S.planView = true; go('exam'); return; }
   if (a === 'plan-back') { S.planView = false; goBackSmart('exam'); return; }
   if (a === 'plan-gen') { buildPlan(); S.planView = true; go('exam'); return; }
@@ -4313,6 +4353,10 @@ document.addEventListener('click', (e) => {
     const papers = items ? items.map(it=>it.q.paperId) : ids.map(id=>S.practice.qs.find(q=>q.id===id)?.paperId);
     if (!ids.length) return;
     closeSheet();
+    if (!items && S.practice.kind === 'lookup' && ids.length === 1) {
+      openQuestionById(ids[0], '错题再练', papers[0]);
+      return;
+    }
     (async () => {
       const qs = await fetchQuestions(ids,papers);
       if (qs.length) startPractice(qs, '错题再练', qs[0].subject || S.practice.subject, 'wrong');
@@ -5242,8 +5286,8 @@ async function attachKeypoints(qs) {
   } catch { /* 拿不到考点不影响报告主体 */ }
   return qs;
 }
-async function resumeSession() {
-  const s = loadSession();
+async function resumeSession(key = SESSION_KEY) {
+  const s = loadSession(key);
   if (!s) { toast('没有可继续的练习'); return; }
   $('#practice').hidden = false;
   $('#p-body').innerHTML = '<div class="spinner"></div>';
@@ -6132,17 +6176,7 @@ function handleAndroidBack() {
   if (preview) { preview.classList.remove('on'); return true; }
   const sh = $('#sheet');
   if (sh && !sh.hidden) { closeSheet(); return true; }
-  if (S.practice && S.practice.open) {
-    saveCurrentAnswer();
-    tickQCost();
-    if (!saveSession()) return true;
-    S.practice.tasks?.cancelAll(); S.practice.open = false; resumeWeeklyBackup();
-    clearInterval(S.practice.timer);
-    const el = $('#practice');
-    if (el) el.hidden = true;
-    toast(S.practice.exam ? '已保存，限时考试继续计时' : '已保存，可在首页继续');
-    return true;
-  }
+  if (S.practice && S.practice.open) return leavePractice();
   if (S.from) { goBackSmart(S.tab); return true; }
   if (S.tab === 'me' && S.meView && S.meView !== 'main') { S.meView = 'main'; go('me'); return true; }
   if (S.tab === 'library' && S.lib && S.lib.view && S.lib.view !== 'subjects') { S.lib.view = 'subjects'; go('library'); return true; }
