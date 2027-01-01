@@ -4,7 +4,7 @@
 
 上岸是一款免费、无广告的 Android 刷题应用。题库、题图和已有解析随安装包提供。通勤路上做几道专项题，回家再开一套模考，两份进度都能保留。错题、收藏、笔记和写作草稿保存在本机。
 
-**[下载 Android 最新正式版](https://github.com/CHAOYUE116/shangan/releases/latest)** · [1.0.5 更新说明](notes/1.0.5.md) · [完整更新日志](CHANGELOG.md)
+**[下载 Android 正式版 APK](https://github.com/CHAOYUE116/shangan/releases/download/v1.0.5/shangan-1.0.5-release.apk)** · 1.0.5（305） · 约 547 MiB · [发布说明与校验值](https://github.com/CHAOYUE116/shangan/releases/tag/v1.0.5) · [更新日志](CHANGELOG.md)
 
 > **已经安装正式版？** 先在「我的 → 数据与备份 → 导出备份」另存重要记录，再到「我的 → 检查 App 新版本」下载，按系统提示覆盖安装。请勿卸载旧版或清除应用数据。下载不便时，可从本页获取同一份正式版 APK。
 

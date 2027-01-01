@@ -1,30 +1,30 @@
 {
   "schema": 1,
-  "publishedAt": "2027-01-01T03:55:58.736Z",
+  "publishedAt": "2027-01-01T14:27:48.893Z",
   "app": {
-    "version": "1.0.4",
-    "versionCode": 304,
-    "code": 304,
-    "sha256": "87b52b8f23e090c9f96c4740590208611728ef45296083d5f3ed9c3e8e76d65d",
-    "size": 573663033,
-    "name": "shangan-1.0.4-release.apk",
-    "url": "https://github.com/CHAOYUE116/shangan/releases/download/v1.0.4/shangan-1.0.4-release.apk",
+    "version": "1.0.5",
+    "versionCode": 305,
+    "code": 305,
+    "sha256": "0b0e7c5e7f32e816b3a93d2791fb893ceb6bd11f3677d7eb0a98c02745ca314c",
+    "size": 573679086,
+    "name": "shangan-1.0.5-release.apk",
+    "url": "https://github.com/CHAOYUE116/shangan/releases/download/v1.0.5/shangan-1.0.5-release.apk",
     "sources": [
       {
         "name": "gh-proxy",
-        "url": "https://gh-proxy.com/https://github.com/CHAOYUE116/shangan/releases/download/v1.0.4/shangan-1.0.4-release.apk"
+        "url": "https://gh-proxy.com/https://github.com/CHAOYUE116/shangan/releases/download/v1.0.5/shangan-1.0.5-release.apk"
       },
       {
         "name": "github",
-        "url": "https://github.com/CHAOYUE116/shangan/releases/download/v1.0.4/shangan-1.0.4-release.apk"
+        "url": "https://github.com/CHAOYUE116/shangan/releases/download/v1.0.5/shangan-1.0.5-release.apk"
       },
       {
         "name": "ghproxy",
-        "url": "https://ghproxy.net/https://github.com/CHAOYUE116/shangan/releases/download/v1.0.4/shangan-1.0.4-release.apk"
+        "url": "https://ghproxy.net/https://github.com/CHAOYUE116/shangan/releases/download/v1.0.5/shangan-1.0.5-release.apk"
       }
     ],
-    "note": "查看笔记、错题、收藏和搜索结果不再覆盖练习或模考。单题进度可在「回顾」里继续。",
-    "versionName": "1.0.4"
+    "note": "续答、写笔记和结束练习更稳了。另开练习会保留原进度，写笔记时暂停翻页，未批改草稿可在「回顾」继续。",
+    "versionName": "1.0.5"
   },
   "tiku": {
     "dbVersion": "0.5.60-20261117-2140",
@@ -77,6 +77,6 @@
     "rawSha256": "0f206bbc091ce1f93054f4eabebda78683111a793e0759ec72266b38b6793b6b"
   },
   "mirrors": [],
-  "note": "查看笔记、错题、收藏和搜索结果不再覆盖练习或模考。单题进度可在「回顾」里继续。",
-  "updatedAt": "2027-01-01T03:55:58.736Z"
+  "note": "续答、写笔记和结束练习更稳了。另开练习会保留原进度，写笔记时暂停翻页，未批改草稿可在「回顾」继续。",
+  "updatedAt": "2027-01-01T14:27:48.893Z"
 }
