@@ -1,30 +1,30 @@
 {
   "schema": 1,
-  "publishedAt": "2027-01-01T02:58:25.349Z",
+  "publishedAt": "2027-01-01T03:55:58.736Z",
   "app": {
-    "version": "1.0.3",
-    "versionCode": 303,
-    "code": 303,
-    "sha256": "ffd843eef977be291dbff7076f003cd162eaa856c45efaf65c6606011cf2f84a",
-    "size": 573662388,
-    "name": "shangan-1.0.3-release.apk",
-    "url": "https://github.com/CHAOYUE116/shangan/releases/download/v1.0.3/shangan-1.0.3-release.apk",
+    "version": "1.0.4",
+    "versionCode": 304,
+    "code": 304,
+    "sha256": "87b52b8f23e090c9f96c4740590208611728ef45296083d5f3ed9c3e8e76d65d",
+    "size": 573663033,
+    "name": "shangan-1.0.4-release.apk",
+    "url": "https://github.com/CHAOYUE116/shangan/releases/download/v1.0.4/shangan-1.0.4-release.apk",
     "sources": [
       {
         "name": "gh-proxy",
-        "url": "https://gh-proxy.com/https://github.com/CHAOYUE116/shangan/releases/download/v1.0.3/shangan-1.0.3-release.apk"
+        "url": "https://gh-proxy.com/https://github.com/CHAOYUE116/shangan/releases/download/v1.0.4/shangan-1.0.4-release.apk"
       },
       {
         "name": "github",
-        "url": "https://github.com/CHAOYUE116/shangan/releases/download/v1.0.3/shangan-1.0.3-release.apk"
+        "url": "https://github.com/CHAOYUE116/shangan/releases/download/v1.0.4/shangan-1.0.4-release.apk"
       },
       {
         "name": "ghproxy",
-        "url": "https://ghproxy.net/https://github.com/CHAOYUE116/shangan/releases/download/v1.0.3/shangan-1.0.3-release.apk"
+        "url": "https://ghproxy.net/https://github.com/CHAOYUE116/shangan/releases/download/v1.0.4/shangan-1.0.4-release.apk"
       }
     ],
-    "note": "修复备份隐私、导入日期和切换考试后抽错科目的问题，保留档案输入。请直接覆盖安装，勿先卸载。旧备份请妥善保管，升级后建议重新导出。",
-    "versionName": "1.0.3"
+    "note": "查看笔记、错题、收藏和搜索结果不再覆盖练习或模考。单题进度可在「回顾」里继续。",
+    "versionName": "1.0.4"
   },
   "tiku": {
     "dbVersion": "0.5.60-20261117-2140",
@@ -77,6 +77,6 @@
     "rawSha256": "0f206bbc091ce1f93054f4eabebda78683111a793e0759ec72266b38b6793b6b"
   },
   "mirrors": [],
-  "note": "修复备份隐私、导入日期和切换考试后抽错科目的问题，保留档案输入。请直接覆盖安装，勿先卸载。旧备份请妥善保管，升级后建议重新导出。",
-  "updatedAt": "2027-01-01T02:58:25.349Z"
+  "note": "查看笔记、错题、收藏和搜索结果不再覆盖练习或模考。单题进度可在「回顾」里继续。",
+  "updatedAt": "2027-01-01T03:55:58.736Z"
 }
