@@ -65,6 +65,35 @@ export function serializeSession(p) {
   };
 }
 
+export function readSessions(raw) {
+  if (!raw) return [];
+  const first = JSON.parse(raw);
+  const {otherSessions = [], ...main} = first;
+  if (!Array.isArray(otherSessions)) throw Error('无法读取其他练习');
+  const ids = new Set();
+  return [main, ...otherSessions].map(s => {
+    if (!s || !Array.isArray(s.ids) || !s.ids.length || s.otherSessions !== undefined) throw Error('练习进度不完整');
+    // 很早的备份没有 submissionId。根据未修改的断点生成稳定标识，仅读取时不写库。
+    const id = String(s.submissionId || ('legacy-' + (Number(s.ts)||0) + '-' + s.ids.length + '-' + s.ids[0]));
+    if (ids.has(id)) throw Error('重复的练习标识');
+    ids.add(id);
+    return {...s, submissionId:id};
+  });
+}
+
+export function writeSession(storage, key, id, next) {
+  const all = readSessions(storage.getItem(key));
+  const keep = all.filter(s=>s.submissionId!==id);
+  if (next) keep.unshift(next);
+  else if (keep.length===all.length) return;
+  // 保留原键和最近一份练习的旧格式。一次 setItem 原子切换整组进度，写满时原值仍在。
+  if (!keep.length) storage.removeItem(key);
+  else {
+    const [first,...otherSessions]=keep;
+    storage.setItem(key, JSON.stringify(otherSessions.length ? {...first,otherSessions} : first));
+  }
+}
+
 export function archiveExam(p, right, used, flagged) {
   const modules = new Map();
   const items = p.qs.map((q,i) => {

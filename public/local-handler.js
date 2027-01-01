@@ -90,6 +90,7 @@ export function createLocalHandler({ query, records, store, ai }) {
         sub: qs.get('sub') || undefined,
         mock: qs.get('mock') || '',
         n: Number(qs.get('n') || 10),
+        materialOnly: qs.get('materialOnly') || undefined,
         types: qs.get('types') || undefined,
         year: qs.get('year') || undefined, // 自定义刷题：'all'|'3'|'5'|'10'；缺省近十年
         difficulty: qs.get('difficulty') || undefined, // 自定义刷题：'easy'|'balanced'|'hard'|'random'

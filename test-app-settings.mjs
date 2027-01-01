@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import {withApp} from './tools/tests/with-app.mjs';
+
+await withApp(async({page,boot})=>{
+  await page.locator('[data-tab=me]').click();
+  const instant=page.locator('[data-instant]'), auto=page.locator('[data-auto-next]'), recite=page.locator('[data-recite]');
+  await instant.waitFor();
+  for (const btn of [instant,auto,recite]) {
+    const box=await btn.boundingBox();
+    assert(box.height>=48 && box.width>=225,'设置项整行可点击');
+    assert.equal(await btn.getAttribute('role'),'switch');
+    assert.ok(await btn.getAttribute('aria-label'));
+  }
+  assert.equal(await page.locator('.profile-card').count(),1);
+  assert.doesNotMatch(await page.innerText('#view'),/调成喜欢的样子/);
+  await instant.locator('.opt-label').click();
+  assert.equal(await instant.getAttribute('aria-checked'),'false');
+  await auto.focus();await page.keyboard.press('Space');
+  assert.equal(await auto.getAttribute('aria-checked'),'true');
+  await recite.click();
+  assert(await instant.isDisabled()&&await auto.isDisabled());
+  await recite.click();
+  assert.equal(await instant.getAttribute('aria-checked'),'false');
+  const trial=page.locator('[data-act=try-settings]');
+  await trial.click();
+  assert.equal(await page.locator('#toast.show').count(),0,'切换后立即试答时，旧提示不能盖住选项');
+  assert.match(await trial.innerText(),/试答 2 题/);
+  await page.locator('[data-sample-option="1"]').click();
+  await page.locator('[data-sample-confirm]').click();
+  await page.waitForFunction(()=>$('#sheet')?.innerText.includes('第 2 / 2 题'));
+  await page.locator('#sheet .sheet-close').click();
+  assert.deepEqual(await page.evaluate(async()=>[loadSession(),(await window.__LOCAL_STORE__.getAll('records')).length]),[null,0]);
+  await instant.click();
+  await page.evaluate(async()=>{const qs=await fetchQuestions([1285,1293],[47,47]);startPractice(qs,'单选','公务员·行测')});
+  assert.equal(await page.locator('[data-confirm]').count(),0);
+  assert.match(await page.innerText('#p-actions'),/点选即判题/);
+  await page.locator('[data-opt="0"]').click();
+  await page.waitForSelector('#p-actions [data-next]');
+  await page.locator('#p-close').click();
+  await page.locator('[data-tab=library]').click();
+  await page.locator('.module-start').first().waitFor();
+  assert.match(await page.locator('.module-start').first().innerText(),/开练/);
+  await page.locator('[data-toggle-group]').first().click();
+  assert.equal(await page.evaluate(()=>S.practice.open),false);
+  assert.ok(await page.locator('[data-toggle-group][aria-expanded=true]').count());
+  await page.locator('[data-tab=review]').click();
+  await page.locator('[data-drop-fixed] > span:first-child').click();
+  await page.waitForFunction(()=>document.querySelector('[data-drop-fixed]')?.getAttribute('aria-checked')==='false');
+  const backup=async()=>{
+    await page.locator('[data-tab=me]').click();
+    await page.locator('[data-act=backup]').click();
+    await page.locator('#bk-auto').waitFor();
+  };
+  await backup();
+  await page.locator('#bk-auto .opt-label').click();
+  assert.equal(await page.locator('#bk-auto').getAttribute('aria-checked'),'false');
+  await boot();await backup();
+  assert.equal(await page.locator('#bk-auto').getAttribute('aria-checked'),'false');
+  await page.locator('#bk-auto').press('Enter');
+  assert.equal(await page.evaluate(()=>localStorage.getItem('backup_auto_enabled')),'1');
+  console.log('✓ 全行开关、键盘、背题状态、试答不落盘、即时判题与题库展开');
+});

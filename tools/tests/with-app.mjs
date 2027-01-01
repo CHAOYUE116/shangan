@@ -7,7 +7,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 const android=fileURLToPath(new URL('../../../app-shangan/android/app/src/main/assets/',import.meta.url));
-export async function withApp(test,{assets=android,root=path.join(assets,'public')}={}) {
+export async function withApp(test,{assets=android,root=path.join(assets,'public'),fresh=false}={}) {
 const version=fs.readFileSync(path.join(assets,'db-version.txt'),'utf8').trim().split(/\s+/)[0];
 const db=new DatabaseSync(path.join(assets,'tiku_app.db'),{readOnly:true});
 const imgs=new DatabaseSync(path.join(assets,'images.db'),{readOnly:true});
@@ -41,7 +41,7 @@ await context.route('**/*',async route=>{
  if(!file.startsWith(root+path.sep)||!fs.existsSync(file)||!fs.statSync(file).isFile())return route.fulfill({status:404,body:''});
  return route.fulfill({path:file});
 });
-await context.addInitScript((version)=>{
+await context.addInitScript(({version,fresh})=>{
  const query=(meth,sql,args)=>{const xhr=new XMLHttpRequest();xhr.open('POST','/__mock_read_sql',false);xhr.send(JSON.stringify([meth,sql,args]));return xhr.responseText};
  window.NativeDB={open:()=>'ok',flavor:()=>'prod',getDbVersion:()=>version,get:(s,a)=>query('get',s,a),all:(s,a)=>query('all',s,a)};
  window.__files={};
@@ -50,10 +50,11 @@ await context.addInitScript((version)=>{
    readFile:async({path})=>{if(!window.__files[path])throw Error('missing');return {data:window.__files[path]}},
    getUri:async()=>({uri:''}),readdir:async()=>({files:[]}),deleteFile:async()=>{}
  }}};
+ if (fresh) return;
  // 模拟正常重启，不覆盖上一次实际保存的备考档案。
  if (localStorage.getItem('sg_profile') === null) localStorage.setItem('sg_profile',JSON.stringify({examType:'公务员',province:'山东',examName:'国考',examDate:'2027-11-28',dailyGoal:20,scheme:'公务员·国考',excluded:[]}));
  localStorage.setItem('sg_ai_onboard','skip');localStorage.setItem('sg_skills_seeded','1');localStorage.setItem('sg_settings_v1',JSON.stringify({autoNext:false}));
-},version);
+},{version,fresh});
 const boot=async()=>{await page.goto(origin+'/');await page.waitForFunction(()=>window.__BOOT__?.some(x=>x[0]==='home-rendered'));await page.evaluate(async()=>{await window.__LOCAL_API_PROMISE__;});};
  await boot();
 

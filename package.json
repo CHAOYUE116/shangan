@@ -1,8 +1,8 @@
 {
     "name": "kaogong-quiz",
-    "version": "1.0.4",
+    "version": "1.0.5",
     "shangan": {
-        "versionCode": 304
+        "versionCode": 305
     },
     "private": true,
     "type": "module",

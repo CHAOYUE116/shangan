@@ -19,13 +19,13 @@ export { bytesToBase64 } from './lib/backup-crypto.js';
 
 export const FORMAT = 'kaogong-backup';
 export const FORMAT_VERSION = 2;
-export const APP_VERSION = '1.0.4';
+export const APP_VERSION = '1.0.5';
 
 const TABLES = {
   records: ['records','records'], favorites: ['favorites','favorites'], notes: ['notes','notes'],
   essays: ['essays','essays'], customBatches: ['custom_batches','batches'], customQuestions: ['custom_questions','questions'],
 };
-const PREF_KEYS = ['theme', 'custom_practice_cfg', 'sg_review_v1', 'sg_session_v1', 'sg_lookup_session_v1', 'sg_last_subject', 'sg_profile',
+const PREF_KEYS = ['theme', 'custom_practice_cfg', 'sg_review_v1', 'sg_session_v1', 'sg_lookup_session_v1', 'sg_writing_drafts_v1', 'sg_last_subject', 'sg_profile', 'sg_browse_v1',
   'sg_exam_history_v1', 'sg_diag_v1', 'sg_diag_skipped', 'sg_plan_v1', 'sg_settings_v1', 'sg_pol_read_v1',
   'sg_theta_v1', 'sg_last', 'sg_last_round_rate', 'sg_review_spread_v1', 'sg_review_backfilled'];
 const PREF_PREFIXES = ['custom_bank_mode:', 'custom_bank_count:'];

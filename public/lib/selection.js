@@ -33,6 +33,7 @@ export function normalizeRequest(subject, input = {}, smart = false) {
     years:years(input.year ?? (smart || isEssay(subject) ? 'all' : '10')),
     chapters:chapters.map(v=>String(v).trim()).filter(Boolean).slice(0,300),
     custom:input.custom === true || String(input.custom) === '1',
+    materialOnly:!smart && isEssay(subject) && String(input.materialOnly)==='1',
   };
 }
 
@@ -79,6 +80,10 @@ function fetchMeta(engine, field, keys, opt, info, limit) {
   const values = [...keys];
   const conditions = ['q.' + field + ' IN ('+marks(keys)+')'];
   if (info.bad) conditions.push('coalesce(q.q_bad,0)=0');
+  // 单篇写作入口先筛选带原文的独立题。不能从随机小样本中碰运气或拆出半组材料。
+  if (opt.materialOnly) {
+    conditions.push("length(trim(q.material))>0 AND trim(coalesce(q.options,'')) IN ('','[]','null')");
+  }
   // 老导入记录把无答案存成字面量 NaN。先移出抽样，避免它们挤掉同条件下的可用行。
   if (!isEssay(opt.subject) || opt.smart || opt.types.length) {
     conditions.push("lower(trim(coalesce(q.answer,''))) NOT IN ('nan','null','undefined')");
@@ -204,6 +209,7 @@ export function createSelector(tiku, practice, serialize) {
     const papers=new Map(allowed.map(p=>[p.id,p]));
     if (!papers.size) return [];
     const eligible = q => papers.has(q.paperId) && !tiku.blockedIds?.has(q.questionId) &&
+      (!opt.materialOnly || !(members.get(group.get(q.questionId))?.size>1)) &&
       (!opt.types.length || opt.types.includes(+q.type)) &&
       (!opt.template || !opt.chapters.length || moduleIndex(q,opt.template)>=0);
     const {group,members}=materialIndex(subject);

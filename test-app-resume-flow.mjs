@@ -1,0 +1,86 @@
+import assert from 'node:assert/strict';
+import {withApp} from './tools/tests/with-app.mjs';
+
+await withApp(async({page,boot})=>{
+  const old=await page.evaluate(async()=>{
+    const qs=await fetchQuestions([37303,3837275],[397,127787]);
+    startPractice(qs,'旧版模考','公务员·行测','exam');
+    const p=S.practice;
+    p.exam=true;p.remaining=p.limitSec=900;p.deadline=Date.now()+900000;
+    p.flagged={0:true};p.selected=[0,1];moveToQuestion(1);p.selected=0;leavePractice();
+    return JSON.parse(localStorage.getItem(SESSION_KEY));
+  });
+  assert.equal(old.idx,1);
+  await boot();
+  const second=await page.evaluate(async()=>{
+    const qs=await fetchQuestions([1285,1293],[47,47]);
+    startPractice(qs,'每日练习','公务员·行测','new');
+    S.practice.flagged={1:true};moveToQuestion(1);leavePractice();
+    return loadSession().submissionId;
+  });
+  await boot();
+  const main=page.locator('.hero-btn');
+  assert.match(await main.innerText(),/继续考试.*2\s*\/\s*2/,'有未交模考时唯一主按钮必须恢复模考');
+  assert.equal(await page.locator('[data-act=resume-session]').count(),1);
+  assert.equal(await page.locator('[data-act=resume-other]').count(),1);
+  const before=await page.evaluate(()=>localStorage.getItem(SESSION_KEY));
+  await page.locator('[data-act=another-practice]').click();
+  assert.match(await page.locator('#sheet').innerText(),/继续计时/);
+  await page.locator('#sheet [data-act=close-sheet]').click();
+  assert.equal(await page.evaluate(()=>localStorage.getItem(SESSION_KEY)),before);
+  await main.click();
+  await page.waitForFunction(()=>S.practice.open&&S.practice.exam);
+  const info=await page.evaluate(()=>{
+    const p=S.practice;return [p.submissionId,p.idx,p.selected,p.answers[0].selected,p.flagged[0],p.deadline];
+  });
+  assert.deepEqual(info,[old.submissionId,1,0,[0,1],true,old.deadline]);
+  await page.locator('#p-close').click();
+  await page.locator('[data-act=another-practice]').click();
+  await page.locator('#sheet [data-act=keep-and-start]').click();
+  await page.waitForFunction(()=>S.practice.open&&!S.practice.exam&&!S.dailyBusy);
+  const daily=await page.evaluate(()=>{leavePractice();return loadSession().submissionId});
+  assert.notEqual(daily,second);
+  await boot();
+  const safety=await page.evaluate(async()=>{
+    const bk=await import('/backup.js'),store=window.__LOCAL_STORE__;
+    const before=localStorage.getItem(SESSION_KEY);
+    const copy=await bk.buildPayload(store,{includeKeys:false});
+    localStorage.removeItem(SESSION_KEY);
+    await bk.applyImport(store,copy,'replace');
+    return {count:sessionList().length,same:localStorage.getItem(SESSION_KEY)===before};
+  });
+  assert.deepEqual(safety,{count:3,same:true});
+  await boot();
+  await main.click();
+  await page.waitForFunction(()=>S.practice.exam&&S.practice.open);
+  await page.evaluate(()=>submitExam());
+  const result=await page.evaluate(()=>({count:loadExamHistory().length,pending:sessionList().map(x=>x.submissionId)}));
+  assert.equal(result.count,1);
+  assert.deepEqual(result.pending.sort(),[second,daily].sort());
+  await boot();
+  await main.click();
+  await page.waitForFunction(()=>S.practice.open);
+  assert.equal(await page.evaluate(()=>S.practice.submissionId),daily);
+  await page.locator('#p-close').click();
+  await page.locator('[data-act=resume-other]').click();
+  await page.waitForFunction(()=>S.practice.open);
+  assert.deepEqual(await page.evaluate(()=>[S.practice.submissionId,S.practice.idx,S.practice.flagged[1]]),[second,1,true]);
+  await page.evaluate(()=>{leavePractice();go('library')});
+  const expired=await page.evaluate(async()=>{
+    const qs=await fetchQuestions([1285,1293],[47,47]);
+    startPractice(qs,'离开后到期的模考','公务员·行测','exam');
+    const p=S.practice;
+    p.exam=true;p.deadline=Date.now()-1000;p.remaining=0;p.limitSec=600;
+    p.selected=3;leavePractice();go('home');
+    return [p.submissionId,loadExamHistory().length,$('.hero-btn').innerText];
+  });
+  assert.match(expired[2],/交卷/);
+  await main.click();
+  await page.waitForFunction(()=>!examSubmitting && !S.practice.open && S.examResult?.title==='离开后到期的模考');
+  await page.waitForTimeout(350);
+  assert.match(await page.innerText('#sheet'),/交卷完成/);
+  assert.deepEqual(await page.evaluate(()=>[loadExamHistory().length,sessionList().length]),[expired[1]+1,2]);
+  await page.locator('#sheet [data-act=finish-home]').click();
+  assert.equal(await page.evaluate(()=>S.tab),'home');
+  console.log('✓ 旧版模考 + 两份练习，主入口、取消、重启、备份恢复、交卷互不覆盖');
+});
